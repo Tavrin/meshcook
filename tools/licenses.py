@@ -3,7 +3,8 @@
 
     tools/licenses.py [TARGET] > LICENSES.txt
 
-Fails when a crate has no licence file and no licence that is known here.
+Crates without a licence file are listed with their licence and address, and
+named on the error output.
 """
 
 import json
@@ -40,6 +41,9 @@ for package in sorted((packages[index] for index in used), key=lambda p: p["name
     files = [f for f in folder.iterdir() if f.is_file() and f.name.lower().startswith(NAMES)]
     folders = [f for f in folder.iterdir() if f.is_dir() and f.name.lower().startswith(NAMES)]
     files += [f for inner in folders for f in inner.iterdir() if f.is_file()]
+    # The licences of C sources that a crate brings along.
+    files += [f for f in folder.glob("*/*") if f.is_file() and f.name.lower().startswith(NAMES)]
+    files = list(dict.fromkeys(files))
     if not files:
         missing.append(name)
         print(f"{name}: {package['license']}, {package['repository']}\n")
