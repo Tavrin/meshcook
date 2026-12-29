@@ -10,6 +10,11 @@ use meshcook::commands::{Access, Check, Convert, Diff, Inspect, MakeCollider, Me
 use meshcook::error::Result;
 use serde::Serialize;
 
+/// The allocator of musl has one lock for all threads.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// Turn 3D models into game-ready glTF.
 ///
 /// Reads glTF, FBX, OBJ, STL and PLY; writes glTF. Exit code 0 means done or

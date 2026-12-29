@@ -12,6 +12,7 @@ No code of another project is copied into this program. It depends on:
 | `image` | Reading and writing pictures | MIT OR Apache-2.0 |
 | `glam` | Vectors and matrices | MIT OR Apache-2.0 |
 | `clap` | Command line | MIT OR Apache-2.0 |
+| `mimalloc` | Memory allocation in the static Linux programs, with [mimalloc](https://github.com/microsoft/mimalloc) in it | MIT |
 | `serde`, `serde_json`, `schemars` | JSON and its schemas | MIT OR Apache-2.0, `schemars` MIT |
 
 Their own dependencies are under MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause,
