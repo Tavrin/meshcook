@@ -1,0 +1,82 @@
+name: Release
+
+# A tag such as v0.1.0 builds the programs and attaches them to a GitHub
+# release. Started by hand, it only builds them. The crate and the npm
+# packages are published from the release files, by hand.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux-x64, target: x86_64-unknown-linux-musl, runner: ubuntu-latest }
+          - { platform: linux-arm64, target: aarch64-unknown-linux-musl, runner: ubuntu-24.04-arm }
+          - { platform: darwin-x64, target: x86_64-apple-darwin, runner: macos-latest }
+          - { platform: darwin-arm64, target: aarch64-apple-darwin, runner: macos-latest }
+          - { platform: win32-x64, target: x86_64-pc-windows-msvc, runner: windows-latest }
+          - { platform: win32-arm64, target: aarch64-pc-windows-msvc, runner: windows-11-arm }
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - if: contains(matrix.target, 'musl')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      # Windows programs do not need the Visual C++ runtime installed.
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+        env:
+          RUSTFLAGS: ${{ contains(matrix.target, 'windows') && '-C target-feature=+crt-static' || '' }}
+      - name: Try it on a small model
+        run: |
+          program=target/${{ matrix.target }}/release/meshcook
+          printf 'v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n' > small.obj
+          "$program" convert small.obj small.glb
+          "$program" check small.glb --max-triangles 1
+      - name: Pack
+        run: |
+          mkdir -p "pack/${{ matrix.platform }}"
+          suffix=${{ contains(matrix.target, 'windows') && '.exe' || '' }}
+          cp "target/${{ matrix.target }}/release/meshcook$suffix" "pack/${{ matrix.platform }}/"
+          cp README.md LICENSE-MIT LICENSE-APACHE THIRD-PARTY.md "pack/${{ matrix.platform }}/"
+          python=$(command -v python3 || command -v python)
+          PYTHONUTF8=1 "$python" tools/licenses.py ${{ matrix.target }} > "pack/${{ matrix.platform }}/LICENSES.txt"
+          cd pack && tar czf "../meshcook-${{ matrix.platform }}.tar.gz" "${{ matrix.platform }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: meshcook-${{ matrix.platform }}
+          path: meshcook-${{ matrix.platform }}.tar.gz
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+          path: files
+      - name: Take the notes from the changelog
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          test "$version" = "$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          awk -v v="$version" '$0 ~ "^## \\[" v "\\]" {p=1; next} /^## / && p {exit} p' CHANGELOG.md > notes.md
+          test -s notes.md
+          cd files && sha256sum *.tar.gz > SHA256SUMS
+      - run: gh release create "$GITHUB_REF_NAME" files/* --title "$GITHUB_REF_NAME" --notes-file notes.md --verify-tag
+        env:
+          GH_TOKEN: ${{ github.token }}

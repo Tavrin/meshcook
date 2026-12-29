@@ -1,0 +1,49 @@
+[package]
+name = "meshcook"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.98"
+license = "MIT OR Apache-2.0"
+description = "Turn 3D models into game-ready glTF from the command line: convert, simplify, make LODs and colliders, check budgets"
+readme = "README.md"
+keywords = ["gltf", "fbx", "lod", "gamedev", "mcp"]
+categories = ["command-line-utilities", "game-development", "graphics"]
+repository = "https://github.com/Tavrin/meshcook"
+include = ["/src/**/*.rs", "/README.md", "/CHANGELOG.md", "/THIRD-PARTY.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+fbx-rs = "0.1.4"
+glam = "0.33"
+gltf-kit = "0.1.1"
+image = { version = "0.25", default-features = false, features = [
+    "bmp",
+    "dds",
+    "jpeg",
+    "png",
+    "tga",
+    "tiff",
+    "webp",
+] }
+imgio = { version = "0.2.1", default-features = false }
+meshoptimizer-rs = "0.2.20"
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+texture-compressor = { version = "0.2.4", features = ["parallel"] }
+
+[lints.rust]
+missing_docs = "warn"
+unsafe_code = "forbid"
+
+[profile.dev]
+debug = "line-tables-only"
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+codegen-units = 1
+lto = true
+strip = true
