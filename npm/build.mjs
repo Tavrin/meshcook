@@ -60,9 +60,9 @@ copyFileSync(join(root, "README.md"), join(main, "README.md"));
 legal(main);
 write(main, {
   name: "meshcook",
-  description: "Turn FBX, OBJ, STL, PLY and glTF models into game-ready glTF. Command line and MCP server",
+  description: "Turn FBX, OBJ, STL, PLY, USD, Blender and glTF models into game-ready glTF or USDZ. Command line and MCP server",
   ...about,
-  keywords: ["gltf", "glb", "fbx", "lod", "ktx2", "gamedev", "mcp", "3d"],
+  keywords: ["gltf", "glb", "fbx", "usd", "usdz", "lod", "ktx2", "gamedev", "mcp", "3d"],
   bin: { meshcook: "meshcook.js" },
   files: ["meshcook.js", "THIRD-PARTY.md", "LICENSE-MIT", "LICENSE-APACHE"],
   engines: { node: ">=18" },

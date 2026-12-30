@@ -3,7 +3,9 @@
 Turns 3D models into game-ready glTF from the command line. Give it a model
 and a budget; it simplifies the mesh, makes levels of detail and a collision
 shape, shrinks the textures, and tells you what the result costs and how far
-its shape deviates. Coding agents can use the same commands over MCP.
+its shape deviates. It also closes holes, makes texture coordinates, and bakes
+a scan or sculpt onto a light model. Coding agents can use the same commands
+over MCP.
 
 Reads glTF, FBX, OBJ, STL, PLY and USD (`.usd`, `.usda`, `.usdc`, `.usdz`), and
 `.blend` files when Blender is installed. Writes glTF (`.glb` or `.gltf`) and
