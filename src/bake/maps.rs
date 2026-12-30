@@ -170,7 +170,7 @@ impl<'a> Face<'a> {
         let [a, b, c] = corners.map(|corner| light.positions[corner]);
         let area = (b - a).cross(c - a).length();
         let spacing = (area / doubled.abs()).sqrt() / SIDE as f32;
-        (doubled.is_normal() && spacing.is_finite()).then(|| Self {
+        (doubled.is_normal() && spacing.is_finite()).then_some(Self {
             light,
             corners,
             places,
