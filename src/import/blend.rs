@@ -1,0 +1,239 @@
+//! Reads `.blend` files: Blender, when it is installed, turns them into
+//! glTF in the background.
+
+use std::ffi::OsStr;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+use super::{load_below, Choices, Loaded};
+use crate::error::{fail, About as _, Result};
+
+/// Names the program when no option does.
+const VARIABLE: &str = "MESHCOOK_BLENDER";
+
+/// How long Blender may take.
+const PATIENCE: Duration = Duration::from_secs(600);
+
+/// What Blender runs. Modifiers are applied, or else a mirrored model would
+/// miss its other half. Blender cannot do that and keep shape keys, and its
+/// exporter knows only one answer for the whole scene: with shape keys in it,
+/// all other objects get the mesh their modifiers make beforehand. The names
+/// of those that keep theirs are written beside the model.
+const SCRIPT: &str = "\
+import bpy, sys
+path = sys.argv[sys.argv.index('--') + 1]
+more = {'export_all_influences': True} if sys.argv[-1] == 'more-joints' else {}
+objects = list(bpy.context.scene.objects)
+groups = [o.instance_collection for o in objects if o.instance_collection]
+objects += [o for group in groups for o in group.all_objects]
+objects = [o for o in dict.fromkeys(objects) if o.type == 'MESH']
+keys = any(o.data.shape_keys for o in objects)
+made, left = [], []
+for o in objects if keys else []:
+    if not any(m.type != 'ARMATURE' and m.show_viewport for m in o.modifiers):
+        continue
+    if o.data.shape_keys or o.library:
+        left.append(o.name)
+        continue
+    # The joints bend the mesh later.
+    joints = [m for m in o.modifiers if m.type == 'ARMATURE' and m.show_viewport]
+    for m in joints:
+        m.show_viewport = False
+    graph = bpy.context.evaluated_depsgraph_get()
+    try:
+        mesh = bpy.data.meshes.new_from_object(
+            o.evaluated_get(graph), preserve_all_data_layers=True, depsgraph=graph)
+        made.append((o, mesh))
+    except RuntimeError:
+        left.append(o.name)
+    for m in joints:
+        m.show_viewport = True
+# Modifiers may look at other objects, which change only now.
+for o, mesh in made:
+    o.data = mesh
+bpy.ops.export_scene.gltf(filepath=path, export_format='GLB', use_visible=True, \
+export_apply=not keys, **more)
+with open(path + '.read', 'w', encoding='utf-8', errors='surrogateescape') as file:
+    file.write('\\n'.join(bpy.utils.blend_paths(absolute=True, packed=False)))
+if left:
+    with open(path + '.kept', 'w', encoding='utf-8') as file:
+        file.write('\\n'.join(left))
+";
+
+/// Follows the output for [`SCRIPT`] when more than four joints are wanted.
+const MORE_JOINTS: &str = "more-joints";
+
+/// A folder that is removed again whatever happens.
+struct Workplace(PathBuf);
+
+impl Workplace {
+    fn new() -> Result<Self> {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let base = std::env::temp_dir();
+        for _ in 0..100 {
+            let count = COUNT.fetch_add(1, Ordering::Relaxed);
+            let path = base.join(format!("meshcook-{}-{count}", std::process::id()));
+            // This fails when somebody else made it.
+            match std::fs::create_dir(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error).about(&path),
+            }
+        }
+        Err(fail!("no temporary folder could be made"))
+    }
+}
+
+impl Drop for Workplace {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Finds Blender: the one asked for, then the environment, then the `PATH`.
+fn find(asked: Option<&Path>) -> Result<PathBuf> {
+    let set = std::env::var_os(VARIABLE).filter(|value| !value.is_empty());
+    let given = asked.map(Path::to_owned).or(set.map(PathBuf::from));
+    if let Some(given) = given {
+        // An absolute path does not depend on the folder Blender starts in.
+        let full = std::path::absolute(&given)?;
+        if full.is_file() {
+            return Ok(full);
+        }
+        return Err(fail!(
+            "there is no program {}; --blender or {VARIABLE} should name Blender itself",
+            given.display()
+        ));
+    }
+    let name = format!("blender{}", std::env::consts::EXE_SUFFIX);
+    let folders = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&folders)
+        .filter(|folder| folder.is_absolute())
+        .map(|folder| folder.join(&name))
+        .find(|path| path.is_file())
+        .ok_or_else(|| {
+            fail!(
+                "reading .blend files needs Blender, which was not found; install it, or name \
+                 it with --blender or {VARIABLE}"
+            )
+        })
+}
+
+/// Reads a `.blend` file with the help of Blender.
+///
+/// Nothing in the file runs: Blender starts without the settings of the user
+/// and with the scripts of files turned off.
+pub(crate) fn load_blend(
+    path: &Path,
+    blender: Option<&Path>,
+    resources: Option<&Path>,
+    choices: Choices,
+) -> Result<Loaded> {
+    std::fs::File::open(path).about(path)?;
+    let full = std::path::absolute(path)?;
+    let blender = find(blender)?;
+    let place = Workplace::new()?;
+    let output = place.0.join("model.glb");
+    let log = place.0.join("log.txt");
+    let file = std::fs::File::create(&log).about(&log)?;
+    let arguments: [&OsStr; 11] = [
+        "--background".as_ref(),
+        "--factory-startup".as_ref(),
+        // This has to stand before the file.
+        "--disable-autoexec".as_ref(),
+        "--python-exit-code".as_ref(),
+        "1".as_ref(),
+        full.as_ref(),
+        // Once more, as settings in a file must not win.
+        "--disable-autoexec".as_ref(),
+        "--python-expr".as_ref(),
+        SCRIPT.as_ref(),
+        "--".as_ref(),
+        output.as_ref(),
+    ];
+    let mut child = Command::new(&blender)
+        .args(arguments)
+        .args(choices.more_joints.then_some(MORE_JOINTS))
+        .current_dir(&place.0)
+        .stdin(Stdio::null())
+        .stdout(file.try_clone()?)
+        .stderr(file)
+        .spawn()
+        .about(&blender)?;
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if start.elapsed() < PATIENCE => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            stopped => {
+                let _ = child.kill();
+                let _ = child.wait();
+                stopped?;
+                return Err(fail!(
+                    "{}: Blender took longer than {} minutes",
+                    path.display(),
+                    PATIENCE.as_secs() / 60
+                ));
+            }
+        }
+    };
+    if !status.success() || !output.is_file() {
+        return Err(fail!(
+            "{}: Blender could not export it{}",
+            path.display(),
+            reason(&log)
+        ));
+    }
+    let mut loaded = load_below(&output, resources, None, choices).map_err(|error| {
+        // The path of the temporary file would only confuse.
+        let text = error.to_string();
+        let own = format!("{}: ", output.display());
+        let text = text.strip_prefix(&own).unwrap_or(&text);
+        fail!("{}: {text}", path.display())
+    })?;
+    // Linked files and pictures belong to the input.
+    let read = beginning(&place.0.join("model.glb.read"));
+    let read = read.lines().map(|path| Path::new(path).canonicalize());
+    loaded.files = read.flatten().collect();
+    let names = beginning(&place.0.join("model.glb.kept"));
+    let mut names = names.lines();
+    let first: Vec<String> = names.by_ref().take(3).map(|name| short(name, 60)).collect();
+    if !first.is_empty() {
+        let more = match names.count() {
+            0 => String::new(),
+            count => format!(" and {count} more"),
+        };
+        loaded.notes.push(format!(
+            "modifiers in Blender were not applied to {}{more}, which have shape keys or belong \
+             to another file",
+            first.join(", ")
+        ));
+    }
+    Ok(loaded)
+}
+
+/// The first part of a text file, empty without one.
+fn beginning(path: &Path) -> String {
+    let mut text = Vec::new();
+    if let Ok(file) = std::fs::File::open(path) {
+        let _ = file.take(1 << 20).read_to_end(&mut text);
+    }
+    String::from_utf8_lossy(&text).into_owned()
+}
+
+fn short(text: &str, most: usize) -> String {
+    text.chars().take(most).collect()
+}
+
+/// The last thing Blender said about an error.
+fn reason(log: &Path) -> String {
+    let text = beginning(log);
+    let error = text.lines().rfind(|line| line.contains("Error"));
+    let error = error.map(str::trim);
+    error.map_or_else(String::new, |line| format!(": {}", short(line, 200)))
+}

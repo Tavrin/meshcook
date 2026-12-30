@@ -4,9 +4,11 @@ mod common;
 
 use std::path::Path;
 
-use common::{add_mesh, ball, creature, folder, paint, picture, show, sphere};
+use common::{add_mesh, ball, creature, folder, gap, paint, picture, plate, show, sphere};
 use gltf_kit::{image_size, Asset, Index};
+use meshcook::collider::{Collider, Options, Shape};
 use meshcook::commands::{Access, Diff, Optimize};
+use meshcook::import::load;
 use meshcook::scene::world_triangles;
 use meshcook::stats::Stats;
 use serde_json::{json, Value};
@@ -176,6 +178,58 @@ fn textures_shrink_and_convert() {
 }
 
 #[test]
+fn dds_and_avif_pictures_are_converted() {
+    let folder = folder("others");
+    // A texture whose only picture is `bytes`, through the extension.
+    let only = |bytes: &[u8], mime: &str, extension: &str| {
+        let mut asset = ball(16, 12);
+        paint(&mut asset, &picture(16, 16));
+        asset.set_image(Index::new(0), mime, bytes).unwrap();
+        let texture = &mut asset.document.textures[0];
+        texture.source = None;
+        texture
+            .extensions
+            .insert(extension.into(), json!({ "source": 0 }));
+        asset.document.use_extension(extension, true);
+        asset.save(folder.join("in.glb")).unwrap();
+        optimize(&folder, json!({ "textures": "png" })).unwrap();
+        let after = open(&folder, "out.glb");
+        assert!(after.document.extensions_used.is_empty());
+        assert_eq!(after.document.textures[0].source, Some(Index::new(0)));
+        let bytes = after.image_bytes(Index::new(0)).unwrap();
+        assert_eq!(gltf_kit::sniff_image(&bytes), Some("image/png"));
+        let color = meshcook::texture::decode(&bytes).unwrap().to_rgb8();
+        color.get_pixel(0, 0).0
+    };
+    let avif = include_bytes!("data/small.avif");
+    let color = only(avif, "image/avif", "EXT_texture_avif");
+    for (found, wanted) in color.into_iter().zip([200i32, 100, 50]) {
+        assert!((i32::from(found) - wanted).abs() < 6, "{color:?}");
+    }
+    // A red BC1 block.
+    let mut words = vec![124, 0x1007, 4, 4, 0, 0, 1];
+    words.extend([0; 11]);
+    words.extend([32, 4, u32::from_le_bytes(*b"DXT1"), 0, 0, 0, 0, 0]);
+    words.extend([0x1000, 0, 0, 0, 0, 0xf800, 0]);
+    let mut dds = b"DDS ".to_vec();
+    dds.extend(words.iter().flat_map(|word| word.to_le_bytes()));
+    let color = only(&dds, "image/vnd-ms.dds", "MSFT_texture_dds");
+    assert_eq!(color, [255, 0, 0]);
+
+    // Next to a picture every program reads, that one is converted.
+    let mut asset = ball(16, 12);
+    paint(&mut asset, &picture(16, 16));
+    asset.save(folder.join("in.glb")).unwrap();
+    optimize(&folder, json!({ "textures": "dds" })).unwrap();
+    std::fs::rename(folder.join("out.glb"), folder.join("in.glb")).unwrap();
+    optimize(&folder, json!({ "max_texture": 8 })).unwrap();
+    let after = open(&folder, "out.glb");
+    assert_eq!(after.document.images.len(), 1);
+    let bytes = after.image_bytes(Index::new(0)).unwrap();
+    assert_eq!(image_size(&bytes), Some((8, 8)));
+}
+
+#[test]
 fn ktx2_pictures_can_be_written_and_read() {
     let folder = folder("ktx2");
     let mut asset = ball(16, 12);
@@ -296,6 +350,113 @@ fn colliders_follow_the_pieces() {
     let shapes = Stats::new(&open(&folder, "out.collision.glb")).unwrap();
     assert_eq!((shapes.pieces, shapes.open_edges), (2, 0));
     assert!(shapes.size[0] >= 6.99);
+}
+
+#[test]
+fn small_round_details_keep_their_form() {
+    let folder = folder("lens");
+    // A dome, with a disc of its own in the texture at the top.
+    let mut grid = sphere(48, 48);
+    let count = grid.positions.len() as u32;
+    let inside = |triangle: &[u32]| triangle.iter().all(|v| *v < 49 * 4);
+    let disc: Vec<u32> = grid
+        .indices
+        .chunks(3)
+        .filter(|t| inside(t))
+        .flatten()
+        .map(|v| v + count)
+        .collect();
+    let rest = grid.indices.chunks(3).filter(|t| !inside(t));
+    grid.indices = rest.flatten().copied().chain(disc).collect();
+    grid.positions.extend_from_within(..);
+    grid.normals.extend_from_within(..);
+    for vertex in 0..count as usize {
+        let [x, _, z] = grid.positions[vertex];
+        grid.coordinates[vertex] = [x * 0.25 + 0.25, z * 0.25 + 0.25];
+        grid.coordinates.push([x * 0.25 + 0.75, z * 0.25 + 0.75]);
+    }
+    let mut asset = Asset::new("test");
+    let mesh = add_mesh(&mut asset, &grid, 1);
+    show(&mut asset, &[(mesh, [0.0; 3])]);
+    asset.save(folder.join("in.glb")).unwrap();
+    let area = |name: &str| -> f32 {
+        let asset = open(&folder, name);
+        let part = &asset.document.meshes[0].primitives[0];
+        let places = asset
+            .read_vectors::<2>(part.attributes["TEXCOORD_0"])
+            .unwrap();
+        let indices = asset.read_integers(part.indices.unwrap()).unwrap();
+        let triangles = indices
+            .chunks(3)
+            .map(|t| t.iter().map(|v| places[*v as usize]));
+        let triangles = triangles.map(Vec::from_iter).filter(|t| t[0][0] > 0.6);
+        triangles
+            .map(|t| {
+                let side = |i: usize| [t[i][0] - t[0][0], t[i][1] - t[0][1]];
+                let (a, b) = (side(1), side(2));
+                (a[0] * b[1] - a[1] * b[0]).abs() / 2.0
+            })
+            .sum()
+    };
+    optimize(&folder, json!({ "ratio": 0.05, "max_error": 0.1 })).unwrap();
+    let left = area("out.glb") / area("in.glb");
+    assert!(left > 0.85, "{left}");
+}
+
+#[test]
+fn the_gap_counts_openings_that_face_each_other() {
+    let folder = folder("facing");
+    // Two boxes without the side towards the other, a hundredth apart.
+    let quads = [[0, 1, 3, 2], [0, 4, 5, 1], [2, 3, 7, 6], [0, 2, 6, 4]];
+    let mut text = String::new();
+    for (corner, open) in [(0.0f32, 1.0), (2.01, -1.0)] {
+        for i in 0..8 {
+            let [x, y, z] = [i >> 2 & 1, i >> 1 & 1, i & 1].map(|v| v as f32);
+            text += &format!("v {} {y} {z}\n", corner + x * open);
+        }
+    }
+    for start in [1, 9] {
+        for quad in quads {
+            let [a, b, c, d] = quad.map(|v| v + start);
+            text += &format!("f {a} {b} {c} {d}\n");
+        }
+    }
+    std::fs::write(folder.join("boxes.obj"), text).unwrap();
+    let asset = load(&folder.join("boxes.obj"), None).unwrap().asset;
+    let options = Options {
+        shape: Shape::Pieces,
+        corners: 64,
+        hulls: 32,
+    };
+    let collider = Collider::new(&asset, options).unwrap();
+    assert_eq!(collider.hulls.len(), 2);
+    assert!(collider.gap > 0.4, "{}", collider.gap);
+}
+
+#[test]
+fn colliders_in_parts_keep_the_hole_of_a_ring() {
+    // A ring of radius 2 whose tube has a radius of 0.3.
+    let mut grid = sphere(48, 12);
+    for (point, [u, v]) in grid.positions.iter_mut().zip(&grid.coordinates) {
+        let [turn, around] = [*u, *v].map(|part| part * std::f32::consts::TAU);
+        let out = 2.0 + 0.3 * around.cos();
+        *point = [out * turn.cos(), 0.3 * around.sin(), out * turn.sin()];
+    }
+    let mut asset = Asset::new("test");
+    let mesh = add_mesh(&mut asset, &grid, 1);
+    show(&mut asset, &[(mesh, [0.0; 3])]);
+    let make = |shape| {
+        let options = Options {
+            shape,
+            corners: 32,
+            hulls: 16,
+        };
+        Collider::new(&asset, options).unwrap()
+    };
+    assert!(make(Shape::Hull).gap > 1.5);
+    let ring = make(Shape::Parts);
+    assert!((6..=16).contains(&ring.hulls.len()), "{}", ring.hulls.len());
+    assert!(ring.gap < 0.25, "{}", ring.gap);
 }
 
 #[test]
@@ -624,4 +785,18 @@ fn a_small_file_cannot_take_all_memory() {
         report["after"]["draw_calls"],
         report["before"]["draw_calls"]
     );
+}
+
+#[test]
+fn a_thin_plate_keeps_two_sides() {
+    let folder = folder("plate");
+    let mut asset = Asset::new("test");
+    let mesh = add_mesh(&mut asset, &plate(60, 0.004), 1);
+    show(&mut asset, &[(mesh, [0.0; 3])]);
+    asset.save(folder.join("in.glb")).unwrap();
+    let report = optimize(&folder, json!({ "triangles": 400, "lods": [0.3] })).unwrap();
+    let asset = open(&folder, "out.glb");
+    let triangles = world_triangles(&asset).unwrap();
+    assert!((350..=410).contains(&triangles.len()), "{report}");
+    assert!(gap(&triangles) > 0.0008, "{}", gap(&triangles));
 }

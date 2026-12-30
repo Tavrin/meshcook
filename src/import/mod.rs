@@ -1,25 +1,31 @@
 //! Reading model files of any supported format into a glTF asset.
 
+mod blend;
 mod fbx;
 mod obj;
 mod ply;
 mod soup;
 mod stl;
+#[cfg(feature = "usd")]
+mod usd;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::path::{Component, Path, PathBuf};
 
+pub(crate) use blend::load_blend;
 use gltf_kit::{Asset, Directory, Image, Index, Limits, Node, Resolver, Scene};
 use serde_json::Value;
 
 use crate::error::{fail, About as _, Result};
 use crate::scene::roots;
-use crate::texture;
+use crate::texture::{self, NormalMaps};
 
 /// The file extensions [`load`] reads.
-pub const FORMATS: [&str; 6] = ["glb", "gltf", "fbx", "obj", "stl", "ply"];
+pub const FORMATS: &[&str] = &[
+    "glb", "gltf", "fbx", "obj", "stl", "ply", "usd", "usda", "usdc", "usdz", "blend",
+];
 
 /// A loaded model and what a person should know about the conversion.
 #[derive(Debug, Default)]
@@ -28,14 +34,22 @@ pub struct Loaded {
     pub asset: Asset,
     /// Content that was changed, skipped or not found.
     pub notes: Vec<String>,
-    /// The files a `.gltf` consists of, links resolved.
+    /// What was read besides the file itself, links resolved.
     pub(crate) files: Vec<PathBuf>,
 }
 
 /// Loads a model by its file extension. Textures are read from the folder of
 /// the file, or from anywhere below `resources` when given.
 pub fn load(path: &Path, resources: Option<&Path>) -> Result<Loaded> {
-    load_below(path, resources, None)
+    load_below(path, resources, None, Choices::default())
+}
+
+/// What a person may decide about the reading of other formats.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Choices {
+    pub normal_maps: NormalMaps,
+    /// Keep eight joints for a point instead of four.
+    pub more_joints: bool,
 }
 
 /// What `stored` bytes may grow to. Formats repeat and leave out data, so a
@@ -56,6 +70,7 @@ pub(crate) fn load_below(
     path: &Path,
     resources: Option<&Path>,
     root: Option<&Path>,
+    choices: Choices,
 ) -> Result<Loaded> {
     let kind = extension(path);
     let folder = path.parent().unwrap_or(Path::new(""));
@@ -69,19 +84,32 @@ pub(crate) fn load_below(
         let main = std::fs::metadata(path).about(path)?.len();
         let mut asset = Asset::open_with(path, &files, limits(main as usize))?;
         asset.limits = limits(asset.buffers.iter().map(Vec::len).sum());
-        let notes = asset
+        let mut notes: Vec<String> = asset
             .missing_files
             .iter()
             .map(|(uri, reason)| format!("{uri} is missing: {reason}"))
             .collect();
+        notes.extend(texture::turn_normal_maps(
+            &mut asset,
+            choices.normal_maps,
+            true,
+        )?);
         Loaded {
             asset,
             notes,
             files: files.read.into_inner(),
         }
+    } else if matches!(kind.as_str(), "usd" | "usda" | "usdc" | "usdz") {
+        load_usd(path, folder, resources, root, choices)?
+    } else if kind == "blend" {
+        return Err(fail!(
+            "{}: reading .blend files starts Blender, which is not allowed here",
+            path.display()
+        ));
     } else {
         let bytes = std::fs::read(path).about(path)?;
         let mut context = Context::new(folder, resources, path, bytes.len());
+        context.choices = choices;
         match kind.as_str() {
             "fbx" => fbx::load(&bytes, &mut context),
             "obj" => obj::load(&bytes, &mut context),
@@ -93,20 +121,63 @@ pub(crate) fn load_below(
             )),
         }
         .about(path)?;
+        let files = context.read;
         let mut asset = context.asset;
         // Morph targets touch few vertices; empty stretches cost nothing.
         asset.sparsify_morphs()?;
         asset.prune()?;
         let mut notes = context.notes;
-        notes.extend(crate::texture::turn_normal_maps(&mut asset)?);
+        notes.extend(texture::turn_normal_maps(
+            &mut asset,
+            choices.normal_maps,
+            false,
+        )?);
         Loaded {
             asset,
             notes,
-            files: Vec::new(),
+            files,
         }
     };
     loaded.notes.dedup();
     Ok(loaded)
+}
+
+#[cfg(feature = "usd")]
+fn load_usd(
+    path: &Path,
+    folder: &Path,
+    resources: Option<&Path>,
+    root: Option<&Path>,
+    choices: Choices,
+) -> Result<Loaded> {
+    std::fs::File::open(path).about(path)?;
+    let mut context = Context::new(folder, resources, path, 0);
+    context.choices = choices;
+    usd::load(path, root, &mut context).about(path)?;
+    let files = context.read;
+    let mut asset = context.asset;
+    asset.sparsify_morphs()?;
+    asset.prune()?;
+    let mut notes = context.notes;
+    // The format says which way its normal maps point.
+    let turned = texture::turn_normal_maps(&mut asset, choices.normal_maps, true)?;
+    notes.extend(turned);
+    Ok(Loaded {
+        asset,
+        notes,
+        files,
+    })
+}
+
+#[cfg(not(feature = "usd"))]
+fn load_usd(
+    path: &Path,
+    _: &Path,
+    _: Option<&Path>,
+    _: Option<&Path>,
+    _: Choices,
+) -> Result<Loaded> {
+    Err(fail!("this meshcook was built without the feature \"usd\"")).about(path)
 }
 
 /// The files a `.gltf` names: beside it, or below the resources.
@@ -241,6 +312,9 @@ pub(crate) struct Context {
     pub notes: Vec<String>,
     /// The name of the file without its extension.
     pub name: String,
+    pub choices: Choices,
+    /// Files that were read, links resolved. They belong to the input.
+    pub read: Vec<PathBuf>,
     folder: PathBuf,
     /// Files below the folder by lowercase name; filled on first use.
     files: Option<HashMap<String, Vec<PathBuf>>>,
@@ -265,6 +339,8 @@ impl Context {
             asset,
             notes: Vec::new(),
             name,
+            choices: Choices::default(),
+            read: Vec::new(),
             folder: folder.to_owned(),
             files: None,
             resources: resources.map(Path::to_owned),
@@ -329,6 +405,13 @@ impl Context {
                 )
             })
             .cloned()
+    }
+
+    /// The content of a file the model refers to.
+    pub fn open(&mut self, path: &Path) -> Option<Vec<u8>> {
+        let bytes = std::fs::read(path).ok()?;
+        self.read.extend(path.canonicalize());
+        Some(bytes)
     }
 
     /// Adds a picture, converted to PNG when glTF does not allow its format.

@@ -188,10 +188,10 @@ pub(crate) fn roots(doc: &Document) -> Vec<usize> {
 }
 
 /// Four joints and their weights for each vertex.
-type Influences = Vec<[(u32, f32); 4]>;
+pub(crate) type Influences = Vec<[(u32, f32); 4]>;
 
 /// `JOINTS_n` and `WEIGHTS_n` of each set, per vertex.
-fn influences(asset: &Asset, primitive: &Primitive) -> Result<Vec<Influences>> {
+pub(crate) fn influences(asset: &Asset, primitive: &Primitive) -> Result<Vec<Influences>> {
     let mut sets = Vec::new();
     for set in 0.. {
         let (Some(joints), Some(weights)) = (
@@ -222,7 +222,7 @@ pub fn is_collision_shape(name: &str) -> bool {
 }
 
 /// The copies `EXT_mesh_gpu_instancing` draws, relative to the node.
-fn instances(asset: &Asset, node: &Node) -> Result<Option<Vec<DMat4>>> {
+pub(crate) fn instances(asset: &Asset, node: &Node) -> Result<Option<Vec<DMat4>>> {
     let Some(attributes) = node
         .extensions
         .get("EXT_mesh_gpu_instancing")

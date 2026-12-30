@@ -1,10 +1,13 @@
 //! Collision shapes: boxes and convex hulls.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
+use baryx_foundation::math as shape;
+use baryx_vhacd::{decompose_mesh, VhacdParams};
 use clap::ValueEnum;
 use glam::Vec3;
 use gltf_kit::{Asset, Index, Mesh, Node, Primitive, Scene as GltfScene};
+use meshoptimizer_rs as mesh;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -26,6 +29,9 @@ pub enum Shape {
     /// One convex hull for each separate piece, so that gaps between pieces
     /// stay open.
     Pieces,
+    /// Several convex hulls that follow the shape together: a room can be
+    /// entered and a ring keeps its hole.
+    Parts,
 }
 
 /// Limits of the shape.
@@ -35,7 +41,7 @@ pub struct Options {
     pub shape: Shape,
     /// Most corners of a hull.
     pub corners: usize,
-    /// Most hulls; the smallest pieces join their neighbours.
+    /// Most hulls; the smallest pieces or parts join their neighbours.
     pub hulls: usize,
 }
 
@@ -44,8 +50,8 @@ pub struct Options {
 pub struct Collider {
     /// Convex shapes in world space.
     pub hulls: Vec<Hull>,
-    /// The largest distance from the shapes to the model, in metres: how far
-    /// away something can already be stopped.
+    /// The largest distance from the outside of the shapes to the model, in
+    /// metres: how far away something can already be stopped.
     pub gap: f32,
 }
 
@@ -64,16 +70,16 @@ impl Collider {
                 .iter()
                 .map(|points| solid(points, options.corners))
                 .collect(),
+            Shape::Parts => parts(&triangles, options)?,
         };
         let surface = Surface::new(triangles);
-        let shapes = hulls
-            .iter()
-            .flat_map(|hull| {
-                let corner = |i: u32| hull.points[i as usize];
-                hull.triangles.iter().map(move |t| t.map(corner))
-            })
-            .collect();
-        let samples = Surface::new(shapes).samples(4000);
+        // Parts of one solid leave the width of a cell between them; other
+        // shapes only cover each other where they touch.
+        let reach = match options.shape {
+            Shape::Parts => 1.0 / 40.0,
+            _ => 1e-4,
+        };
+        let samples = outside(&hulls, (high - low).max_element() * reach);
         let gap = surface.distances(&samples).into_iter().fold(0.0, f32::max);
         Ok(Self { hulls, gap })
     }
@@ -137,6 +143,104 @@ impl Collider {
         }
         Ok(nodes)
     }
+}
+
+/// Points spread over the outside of the shapes together. Where one shape
+/// continues within `reach` in another, as parts of a solid do, nothing can
+/// come in between.
+fn outside(hulls: &[Hull], reach: f32) -> Vec<Vec3> {
+    let faces: Vec<Vec<(Vec3, f32)>> = hulls
+        .iter()
+        .map(|hull| {
+            let planes = corners(hull).filter_map(|[a, b, c]| {
+                let normal = (b - a).cross(c - a).try_normalize()?;
+                Some((normal, normal.dot(a)))
+            });
+            planes.collect()
+        })
+        .collect();
+    let mut points = Vec::new();
+    for (own, hull) in hulls.iter().enumerate() {
+        let samples = Surface::new(corners(hull).collect()).samples(4000 / hulls.len().min(20));
+        points.extend(samples.into_iter().filter(|point| {
+            let above = |(normal, offset): &(Vec3, f32)| normal.dot(*point) - offset;
+            let face = faces[own]
+                .iter()
+                .max_by(|a, b| above(a).total_cmp(&above(b)));
+            let Some((normal, _)) = face else {
+                return true;
+            };
+            let next = *point + *normal * reach;
+            !faces.iter().enumerate().any(|(other, faces)| {
+                let inside = |(normal, offset): &(Vec3, f32)| normal.dot(next) <= *offset;
+                other != own && faces.iter().all(inside)
+            })
+        }));
+    }
+    points
+}
+
+fn corners(hull: &Hull) -> impl Iterator<Item = [Vec3; 3]> + '_ {
+    let corner = |i: u32| hull.points[i as usize];
+    hull.triangles.iter().map(move |t| t.map(corner))
+}
+
+/// Cuts the shape into convex parts.
+fn parts(triangles: &[[Vec3; 3]], options: Options) -> Result<Vec<Hull>> {
+    /// More detail than this does not change the parts, only the time.
+    const TRIANGLES: usize = 100_000;
+    let (points, indices) = shared_points(triangles);
+    let indices = if triangles.len() > TRIANGLES {
+        let flat: Vec<[f32; 3]> = points.iter().map(Vec3::to_array).collect();
+        mesh::simplify_sloppy(
+            &indices,
+            mesh::Positions::from_packed(&flat),
+            None,
+            TRIANGLES * 3,
+            f32::MAX,
+            &mut mesh::Workspace::default(),
+        )?
+        .indices
+    } else {
+        indices
+    };
+    let points: Vec<_> = points
+        .iter()
+        .map(|p| shape::Vec3::new(p.x, p.y, p.z))
+        .collect();
+    let settings = VhacdParams {
+        resolution: 64,
+        max_convex_hulls: options.hulls.clamp(1, 256),
+        max_vertices_per_hull: options.corners.clamp(4, 128),
+        shrink_wrap: true,
+        ..VhacdParams::default()
+    };
+    let output = decompose_mesh(&points, indices.as_chunks::<3>().0, &settings)
+        .map_err(|error| fail!("the shape cannot be cut into convex parts: {error}"))?;
+    let hulls = output.hulls.iter().map(|hull| {
+        let corners = hull.vertices().iter().map(|p| Vec3::new(p.x, p.y, p.z));
+        solid(&corners.collect::<Vec<_>>(), options.corners)
+    });
+    Ok(hulls.collect())
+}
+
+/// Equal corners as one point, and the triangles as indices.
+fn shared_points(triangles: &[[Vec3; 3]]) -> (Vec<Vec3>, Vec<u32>) {
+    let mut places = HashMap::new();
+    let mut points = Vec::new();
+    let indices = triangles
+        .iter()
+        .flatten()
+        .map(|point| {
+            *places
+                .entry((*point + 0.0).to_array().map(f32::to_bits))
+                .or_insert_with(|| {
+                    points.push(*point);
+                    points.len() as u32 - 1
+                })
+        })
+        .collect();
+    (points, indices)
 }
 
 /// A hull that always has volume: flat and thin pieces get a little more.
@@ -216,21 +320,11 @@ fn box_hull(low: Vec3, high: Vec3) -> Hull {
 /// The points of each separate piece, as triangle corners. Beyond `most`,
 /// the smallest pieces join the nearest larger one.
 fn split(triangles: &[[Vec3; 3]], most: usize) -> Vec<Vec<Vec3>> {
-    let mut places = std::collections::HashMap::new();
-    let numbered: Vec<[u32; 3]> = triangles
-        .iter()
-        .map(|triangle| {
-            triangle.map(|point| {
-                let next = places.len() as u32;
-                *places
-                    .entry((point + 0.0).to_array().map(f32::to_bits))
-                    .or_insert(next)
-            })
-        })
-        .collect();
-    let labels = pieces(places.len(), numbered.iter().copied());
+    let (points, indices) = shared_points(triangles);
+    let numbered = indices.as_chunks::<3>().0;
+    let labels = pieces(points.len(), numbered.iter().copied());
     let mut groups: BTreeMap<u32, Vec<Vec3>> = BTreeMap::new();
-    for (triangle, numbers) in triangles.iter().zip(&numbered) {
+    for (triangle, numbers) in triangles.iter().zip(numbered) {
         groups
             .entry(labels[numbers[0] as usize])
             .or_default()

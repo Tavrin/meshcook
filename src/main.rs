@@ -6,8 +6,11 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use meshcook::bake::Bake;
 use meshcook::commands::{Access, Check, Convert, Diff, Inspect, MakeCollider, Merge, Optimize};
 use meshcook::error::Result;
+use meshcook::repair::Repair;
+use meshcook::unwrap::Unwrap;
 use serde::Serialize;
 
 /// The allocator of musl has one lock for all threads.
@@ -17,8 +20,9 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// Turn 3D models into game-ready glTF.
 ///
-/// Reads glTF, FBX, OBJ, STL and PLY; writes glTF. Exit code 0 means done or
-/// passed, 1 that a check failed, 2 an error.
+/// Reads glTF, FBX, OBJ, STL, PLY and USD, and .blend with the help of Blender;
+/// writes glTF and .usdz. Exit code 0 means done or passed, 1 that a check
+/// failed, 2 an error.
 #[derive(Parser)]
 #[command(version, max_term_width = 100)]
 struct Cli {
@@ -33,7 +37,7 @@ struct Cli {
 enum Command {
     /// Show what a model consists of and costs.
     Inspect(Inspect),
-    /// Convert a model to glTF without changing its content.
+    /// Convert a model to glTF or .usdz without changing its content.
     Convert(Convert),
     /// Simplify, add levels of detail, shrink textures, make a collider, compress.
     Optimize(Box<Optimize>),
@@ -45,15 +49,37 @@ enum Command {
     Diff(Diff),
     /// Put several models into one file.
     Merge(Merge),
+    /// Close holes, join open edges and turn triangles the right way round.
+    Repair(Repair),
+    /// Lay the surface flat: texture coordinates without overlaps.
+    Unwrap(Unwrap),
+    /// Make a light model with textures that show the detail of a heavy one.
+    Bake(Box<Bake>),
     /// Serve the commands to coding agents over the Model Context Protocol.
     Mcp {
         /// The only folder the server may read and write.
         #[arg(long, value_name = "DIR", default_value = ".")]
         root: PathBuf,
+        /// Let the server start Blender to read .blend files. Blender may read
+        /// files outside the folder that such a file refers to.
+        #[arg(long)]
+        allow_blender: bool,
     },
 }
 
+/// Says nothing about crashes of the solver behind `unwrap`: it tries another
+/// way then, and reports an error when there is none.
+fn silence_solver() {
+    let usual = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if !info.location().is_some_and(|at| at.file().contains("faer")) {
+            usual(info);
+        }
+    }));
+}
+
 fn main() -> ExitCode {
+    silence_solver();
     let cli = Cli::parse();
     match run(cli) {
         Ok(true) => ExitCode::SUCCESS,
@@ -75,6 +101,9 @@ fn run(cli: Cli) -> Result<bool> {
         Command::Optimize(options) => print(json, &options.run(&access)?)?,
         Command::Collider(options) => print(json, &options.run(&access)?)?,
         Command::Merge(options) => print(json, &options.run(&access)?)?,
+        Command::Repair(options) => print(json, &options.run(&access)?)?,
+        Command::Unwrap(options) => print(json, &options.run(&access)?)?,
+        Command::Bake(options) => print(json, &options.run(&access)?)?,
         Command::Check(options) => {
             let report = options.run(&access)?;
             print(json, &report)?;
@@ -85,8 +114,14 @@ fn run(cli: Cli) -> Result<bool> {
             print(json, &report)?;
             return Ok(report.passed);
         }
-        Command::Mcp { root } => {
-            let access = Access::below(&root)?;
+        Command::Mcp {
+            root,
+            allow_blender,
+        } => {
+            let mut access = Access::below(&root)?;
+            if allow_blender {
+                access = access.with_blender();
+            }
             meshcook::mcp::serve(&access, std::io::stdin().lock(), std::io::stdout().lock())?;
         }
     }

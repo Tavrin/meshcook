@@ -6,6 +6,7 @@ use std::path::Path;
 
 use common::{folder, picture};
 use gltf_kit::Asset;
+use meshcook::commands::{Access, Convert, Optimize};
 use meshcook::import::load;
 use meshcook::scene::world_triangles;
 use meshcook::stats::Stats;
@@ -469,6 +470,205 @@ fn fbx_skeletons_bend_the_mesh() {
         [1.0, 0.0, 0.0],
     ];
     assert_eq!(corners(&asset), bent);
+}
+
+/// Converts a model of a test folder with options as the MCP server takes them.
+fn convert(folder: &Path, input: &str, options: &[(&str, serde_json::Value)]) -> (Asset, String) {
+    let mut fields = serde_json::json!({
+        "input": folder.join(input),
+        "output": folder.join("out.glb"),
+    });
+    for (name, value) in options {
+        fields[*name] = value.clone();
+    }
+    let command: Convert = serde_json::from_value(fields).unwrap();
+    let report = command.run(&Access::anywhere()).unwrap().to_string();
+    (Asset::open(folder.join("out.glb")).unwrap(), report)
+}
+
+#[test]
+fn points_with_many_joints_can_keep_eight() {
+    let folder = folder("joints");
+    // Six bones pull the first corner with weights 1 to 6, one holds the rest.
+    let (mut objects, mut links) = (String::new(), String::new());
+    for bone in 0..6 {
+        let (model, cluster) = (100 + bone, 200 + bone);
+        let others = if bone == 0 {
+            ("3", "0,1,2", ",1,1")
+        } else {
+            ("1", "0", "")
+        };
+        objects += &format!(
+            " Model: {model}, \"Model::Bone{bone}\", \"LimbNode\" {{ }}\n \
+             Deformer: {cluster}, \"SubDeformer::Bone{bone}\", \"Cluster\" {{\n  \
+             Indexes: *{} {{ a: {} }}\n  Weights: *{} {{ a: {}{} }}\n  \
+             Transform: *16 {{ a: 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 }}\n  \
+             TransformLink: *16 {{ a: 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 }}\n }}\n",
+            others.0,
+            others.1,
+            others.0,
+            bone + 1,
+            others.2
+        );
+        links += &format!(
+            " C: \"OO\",{model},0\n C: \"OO\",{cluster},10\n C: \"OO\",{model},{cluster}\n"
+        );
+    }
+    let text = format!(
+        "; FBX 7.4.0 project file\nFBXHeaderExtension: {{ FBXVersion: 7400 }}\nObjects: {{\n \
+         Geometry: 1, \"Geometry::Leaf\", \"Mesh\" {{\n  \
+         Vertices: *9 {{ a: 0,0,0, 1,0,0, 0,1,0 }}\n  \
+         PolygonVertexIndex: *3 {{ a: 0,1,-3 }}\n }}\n \
+         Model: 2, \"Model::Leaf\", \"Mesh\" {{ }}\n \
+         Deformer: 10, \"Deformer::Skin\", \"Skin\" {{ }}\n{objects}}}\n\
+         Connections: {{\n C: \"OO\",1,2\n C: \"OO\",2,0\n C: \"OO\",10,1\n{links}}}\n"
+    );
+    std::fs::write(folder.join("leaf.fbx"), text).unwrap();
+    let weights = |asset: &Asset| -> Vec<f32> {
+        let attributes = &asset.document.meshes[0].primitives[0].attributes;
+        let sets = ["WEIGHTS_0", "WEIGHTS_1"]
+            .iter()
+            .filter_map(|name| attributes.get(*name));
+        sets.flat_map(|set| asset.read_vectors::<4>(*set).unwrap()[0])
+            .collect()
+    };
+    let (four, report) = convert(&folder, "leaf.fbx", &[]);
+    assert!(report.contains("--more-joints"), "{report}");
+    let near = |found: &[f32], wanted: &[f32]| {
+        found.len() == wanted.len() && found.iter().zip(wanted).all(|(a, b)| (a - b).abs() < 1e-5)
+    };
+    assert!(near(
+        &weights(&four),
+        &[6.0, 5.0, 4.0, 3.0].map(|w| w / 18.0)
+    ));
+    let (eight, report) = convert(&folder, "leaf.fbx", &[("more_joints", true.into())]);
+    assert!(!report.contains("dropped"), "{report}");
+    let all = [6.0, 5.0, 4.0, 3.0, 2.0, 1.0, 0.0, 0.0].map(|w| w / 21.0);
+    assert!(near(&weights(&eight), &all), "{:?}", weights(&eight));
+    assert!(eight.validate().is_valid());
+}
+
+#[test]
+fn fbx_layers_become_one_picture() {
+    let folder = folder("layers");
+    for (name, light) in [("wood.png", 200), ("dirt.png", 128)] {
+        let plain = image::RgbImage::from_pixel(4, 4, image::Rgb([light; 3]));
+        plain.save(folder.join(name)).unwrap();
+    }
+    let text = r#"; FBX 7.4.0 project file
+FBXHeaderExtension: { FBXVersion: 7400 }
+Objects: {
+ Geometry: 1, "Geometry::Board", "Mesh" {
+  Vertices: *9 { a: 0,0,0, 1,0,0, 0,1,0 }
+  PolygonVertexIndex: *3 { a: 0,1,-3 }
+  LayerElementUV: 0 {
+   Name: "map"
+   MappingInformationType: "ByPolygonVertex"
+   ReferenceInformationType: "Direct"
+   UV: *6 { a: 0,0, 1,0, 0,1 }
+  }
+  Layer: 0 {
+   LayerElement: {
+    Type: "LayerElementUV"
+    TypedIndex: 0
+   }
+  }
+ }
+ Model: 2, "Model::Board", "Mesh" { }
+ Material: 3, "Material::Board", "" { ShadingModel: "phong" }
+ LayeredTexture: 4, "LayeredTexture::Both", "" {
+  BlendModes: *2 { a: 0,2 }
+  Alphas: *2 { a: 1,1 }
+ }
+ Texture: 5, "Texture::Wood", "" { RelativeFilename: "wood.png" }
+ Texture: 6, "Texture::Dirt", "" { RelativeFilename: "dirt.png" }
+}
+Connections: {
+ C: "OO",1,2
+ C: "OO",2,0
+ C: "OO",3,2
+ C: "OP",4,3,"DiffuseColor"
+ C: "OO",5,4
+ C: "OO",6,4
+}
+"#;
+    std::fs::write(folder.join("board.fbx"), text).unwrap();
+    let (asset, _, notes) = read(&folder.join("board.fbx"));
+    assert_eq!(asset.document.images.len(), 1, "{notes:?}");
+    let picture = asset.image_bytes(gltf_kit::Index::new(0)).unwrap();
+    let picture = meshcook::texture::decode(&picture).unwrap().to_rgb8();
+    assert_eq!(picture.get_pixel(0, 0).0, [100; 3], "{notes:?}");
+}
+
+#[test]
+fn normal_maps_are_turned_by_name_and_on_request() {
+    let folder = folder("directions");
+    let map = image::RgbImage::from_pixel(8, 8, image::Rgb([128, 200, 230]));
+    map.save(folder.join("wall_nor_dx.png")).unwrap();
+    map.save(folder.join("wall.png")).unwrap();
+    let object = |map: &str| {
+        let text = "mtllib m.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nusemtl a\nf 1/1 2/1 3/1\n";
+        std::fs::write(folder.join("m.obj"), text).unwrap();
+        std::fs::write(folder.join("m.mtl"), format!("newmtl a\nnorm {map}\n")).unwrap();
+    };
+    let green = |options: &[(&str, serde_json::Value)]| {
+        let (asset, report) = convert(&folder, "m.obj", options);
+        let picture = asset.image_bytes(gltf_kit::Index::new(0)).unwrap();
+        let picture = meshcook::texture::decode(&picture).unwrap().to_rgb8();
+        (picture.get_pixel(0, 0).0[1], report)
+    };
+    object("wall_nor_dx.png");
+    let (turned, report) = green(&[]);
+    assert_eq!(turned, 55);
+    assert!(report.contains("made for DirectX"), "{report}");
+    assert_eq!(green(&[("normal_maps", "opengl".into())]).0, 200);
+    object("wall.png");
+    assert_eq!(green(&[]).0, 200);
+    assert_eq!(green(&[("normal_maps", "directx".into())]).0, 55);
+}
+
+#[test]
+fn normal_maps_from_heights_are_not_turned() {
+    let folder = folder("heights-directx");
+    let ramp = image::GrayImage::from_fn(16, 16, |_, y| image::Luma([y as u8 * 15]));
+    ramp.save(folder.join("h.png")).unwrap();
+    let text = "mtllib m.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nusemtl a\nf 1/1 2/1 3/1\n";
+    std::fs::write(folder.join("m.obj"), text).unwrap();
+    std::fs::write(folder.join("m.mtl"), "newmtl a\nbump h.png\n").unwrap();
+    let green = |direction: &str| {
+        let (asset, _) = convert(&folder, "m.obj", &[("normal_maps", direction.into())]);
+        assert_eq!(asset.document.images[0].extras, None);
+        let picture = asset.image_bytes(gltf_kit::Index::new(0)).unwrap();
+        let picture = meshcook::texture::decode(&picture).unwrap().to_rgb8();
+        picture.get_pixel(8, 8).0[1]
+    };
+    assert!(green("opengl") > 130);
+    assert_eq!(green("directx"), green("opengl"));
+}
+
+#[test]
+fn turned_normal_maps_leave_their_container() {
+    let folder = folder("turned-ktx");
+    let mut asset = common::ball(16, 12);
+    common::paint(&mut asset, &picture(16, 16));
+    for material in &mut asset.document.materials {
+        let base = material.pbr_metallic_roughness.take().unwrap();
+        material.normal_texture = base.base_color_texture;
+    }
+    asset.save(folder.join("plain.glb")).unwrap();
+    let command: Optimize = serde_json::from_value(serde_json::json!({
+        "input": folder.join("plain.glb"),
+        "output": folder.join("ktx.glb"),
+        "textures": "ktx2",
+    }))
+    .unwrap();
+    command.run(&Access::anywhere()).unwrap();
+    let (asset, _) = convert(&folder, "ktx.glb", &[("normal_maps", "directx".into())]);
+    let texture = &asset.document.textures[0];
+    assert!(texture.source.is_some() && texture.extensions.is_empty());
+    assert!(asset.document.extensions_required.is_empty());
+    let bytes = asset.image_bytes(texture.source.unwrap()).unwrap();
+    assert_eq!(gltf_kit::sniff_image(&bytes), Some("image/png"));
 }
 
 #[test]

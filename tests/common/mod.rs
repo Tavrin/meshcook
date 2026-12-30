@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 
+use glam::Vec3;
 use gltf_kit::{
     Animation, AnimationSampler, Asset, Channel, ChannelTarget, Component, Element, Format, Image,
     Index, Material, Mesh, Node, PbrMetallicRoughness, Primitive, Scene, Skin, Texture,
@@ -58,6 +59,105 @@ pub fn sphere(columns: u32, rows: u32) -> Grid {
         }
     }
     grid
+}
+
+/// A sheet from -1 to 1 whose middle hangs down, with `steps` squares along
+/// each side. Its upper side comes first, then the lower one, then the rim.
+pub fn plate(steps: u32, thickness: f32) -> Grid {
+    let mut grid = Grid {
+        positions: Vec::new(),
+        normals: Vec::new(),
+        coordinates: Vec::new(),
+        indices: Vec::new(),
+    };
+    let place = |x: u32, z: u32, top: bool| {
+        let [x, z] = [x, z].map(|v| v as f32 / steps as f32 * 2.0 - 1.0);
+        let low = if top { 0.0 } else { thickness };
+        [x, 0.1 * (x * x + z * z) - low, z]
+    };
+    for top in [true, false] {
+        let first = grid.positions.len() as u32;
+        for z in 0..=steps {
+            for x in 0..=steps {
+                let [px, y, pz] = place(x, z, top);
+                grid.positions.push([px, y, pz]);
+                let up = if top { 1.0 } else { -1.0 };
+                let length = (1.0 + 0.04 * (px * px + pz * pz)).sqrt();
+                let normal = [-0.2 * px, 1.0, -0.2 * pz].map(|v| v * up / length);
+                grid.normals.push(normal);
+                grid.coordinates.push([px, pz]);
+            }
+        }
+        for z in 0..steps {
+            for x in 0..steps {
+                let a = first + z * (steps + 1) + x;
+                let [b, c, d] = [a + 1, a + steps + 2, a + steps + 1];
+                let corners = if top {
+                    [a, c, b, a, d, c]
+                } else {
+                    [a, b, c, a, c, d]
+                };
+                grid.indices.extend(corners);
+            }
+        }
+    }
+    for side in 0..4 {
+        let corner = |step: u32| match side {
+            0 => (step, steps),
+            1 => (steps, steps - step),
+            2 => (steps - step, 0),
+            _ => (0, step),
+        };
+        let normal = [
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, -1.0],
+            [-1.0, 0.0, 0.0],
+        ][side];
+        for step in 0..steps {
+            let first = grid.positions.len() as u32;
+            for (step, top) in [
+                (step, false),
+                (step + 1, false),
+                (step + 1, true),
+                (step, true),
+            ] {
+                let (x, z) = corner(step);
+                grid.positions.push(place(x, z, top));
+                grid.normals.push(normal);
+                grid.coordinates.push([0.0, 0.0]);
+            }
+            let corners = [0, 1, 2, 0, 2, 3].map(|corner| first + corner);
+            grid.indices.extend(corners);
+        }
+    }
+    grid
+}
+
+/// How close triangles come to others that face the opposite way.
+pub fn gap(triangles: &[[Vec3; 3]]) -> f32 {
+    let normal = |[a, b, c]: [Vec3; 3]| (b - a).cross(c - a).normalize_or_zero();
+    let mut gap = f32::INFINITY;
+    for triangle in triangles {
+        let own = normal(*triangle);
+        let middle = (triangle[0] + triangle[1] + triangle[2]) / 3.0;
+        for other in triangles
+            .iter()
+            .filter(|other| normal(**other).dot(own) < -0.9)
+        {
+            let facing = normal(*other);
+            // The middle, seen from above, is on the inner side of each edge.
+            let inside = (0..3).all(|i| {
+                let edge = other[(i + 1) % 3] - other[i];
+                edge.cross(middle - other[i]).dot(facing) >= 0.0
+            });
+            if inside {
+                // Positive while the other side is behind this one.
+                gap = gap.min((middle - other[0]).dot(facing) / own.dot(facing));
+            }
+        }
+    }
+    gap
 }
 
 /// Adds a mesh with one primitive for each slice of the triangles.

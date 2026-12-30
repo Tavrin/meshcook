@@ -225,7 +225,7 @@ impl Bounds {
 
 /// The point of a triangle nearest to `p` (Ericson, Real-Time Collision
 /// Detection, 5.1.5). The products of four lengths need the range of `f64`.
-fn closest_point(p: DVec3, corners: &[Vec3; 3]) -> DVec3 {
+pub(crate) fn closest_point(p: DVec3, corners: &[Vec3; 3]) -> DVec3 {
     let [a, b, c] = corners.map(|corner| corner.as_dvec3());
     let (ab, ac) = (b - a, c - a);
     let ap = p - a;

@@ -1,6 +1,7 @@
 //! Reading, resizing and encoding textures.
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
 
 use clap::ValueEnum;
@@ -11,8 +12,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::error::{fail, Result};
-use crate::ktx;
 use crate::surface::parallel_chunks;
+use crate::{dds, ktx};
 
 /// The file format of textures in the output.
 #[derive(
@@ -20,7 +21,8 @@ use crate::surface::parallel_chunks;
 )]
 #[serde(rename_all = "lowercase")]
 pub enum TextureFormat {
-    /// As they are; resized ones keep their format.
+    /// As they are; resized ones keep their format, or become PNG when they
+    /// were DDS or AVIF.
     #[default]
     Keep,
     /// PNG, exact.
@@ -40,8 +42,10 @@ pub enum TextureFormat {
 pub struct Role {
     /// sRGB colour.
     pub color: bool,
-    /// Tangent-space normals.
+    /// Tangent-space normals and nothing else.
     pub normal: bool,
+    /// Normals in one place and something else in another.
+    pub mixed_normal: bool,
     /// The alpha channel is used.
     pub alpha: bool,
 }
@@ -93,13 +97,16 @@ pub fn roles(doc: &Document) -> BTreeMap<usize, Role> {
                 return;
             };
             for image in texture.images() {
+                let normal = name.to_lowercase().contains("normal");
                 let role = roles.entry(image.get()).or_insert(Role {
                     color,
-                    normal: true,
+                    normal,
+                    mixed_normal: false,
                     alpha: false,
                 });
                 role.color |= color;
-                role.normal &= name.to_lowercase().contains("normal");
+                role.mixed_normal |= role.normal != normal;
+                role.normal &= normal;
                 role.alpha |= packed || (base && blended);
             }
         });
@@ -108,7 +115,7 @@ pub fn roles(doc: &Document) -> BTreeMap<usize, Role> {
 }
 
 /// Refuses pictures that would take gigabytes; a blank one is a tiny file.
-fn check_size(width: u32, height: u32) -> Result<()> {
+pub(crate) fn check_size(width: u32, height: u32) -> Result<()> {
     if width == 0 || height == 0 || u64::from(width) * u64::from(height) > 1 << 28 {
         return Err(fail!(
             "a picture of {width} x {height} pixels is not supported"
@@ -119,10 +126,12 @@ fn check_size(width: u32, height: u32) -> Result<()> {
 
 /// Decodes any supported picture, refusing absurd sizes.
 pub fn decode(bytes: &[u8]) -> Result<DynamicImage> {
-    if gltf_kit::sniff_image(bytes) == Some("image/ktx2") {
-        return ktx::decode(bytes);
+    match gltf_kit::sniff_image(bytes) {
+        Some("image/ktx2") => return ktx::decode(bytes),
+        Some("image/avif") => return avif(bytes),
+        _ => {}
     }
-    if let Some(image) = decode_channels(bytes)? {
+    if let Some(image) = dds::decode(bytes)? {
         return Ok(image);
     }
     let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
@@ -143,65 +152,53 @@ pub fn decode(bytes: &[u8]) -> Result<DynamicImage> {
     Ok(DynamicImage::from_decoder(decoder)?)
 }
 
-/// Decodes DDS files with one or two channels (BC4 and BC5), which games use
-/// for normal maps and the `image` crate does not read. Two channels are the
-/// x and y of a normal; its z follows from them.
-fn decode_channels(bytes: &[u8]) -> Result<Option<DynamicImage>> {
-    let word = |offset: usize| {
-        let bytes = bytes.get(offset..offset + 4)?;
-        bytes.first_chunk::<4>().map(|b| u32::from_le_bytes(*b))
-    };
-    if !bytes.starts_with(b"DDS ") {
-        return Ok(None);
+/// The width and height of a picture from its first bytes; `None` when they
+/// do not tell.
+pub(crate) fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if gltf_kit::sniff_image(bytes) == Some("image/avif") {
+        let info = heifer::read_info(bytes).ok()?;
+        return Some((info.width, info.height));
     }
-    let code = word(84).unwrap_or(0).to_le_bytes();
-    let (channels, start) = match (&code, word(128)) {
-        (b"ATI1" | b"BC4U", _) => (1, 128),
-        (b"ATI2" | b"BC5U", _) => (2, 128),
-        // The unsigned variants of the DXGI formats.
-        (b"DX10", Some(79 | 80)) => (1, 148),
-        (b"DX10", Some(82 | 83)) => (2, 148),
-        _ => return Ok(None),
-    };
-    let (Some(height), Some(width)) = (word(12), word(16)) else {
-        return Err(fail!("the DDS file is cut off"));
+    gltf_kit::image_size(bytes).or_else(|| {
+        let reader = image::ImageReader::new(Cursor::new(bytes));
+        reader.with_guessed_format().ok()?.into_dimensions().ok()
+    })
+}
+
+/// The width and height of a picture, without decoding it where the format
+/// allows.
+#[cfg(feature = "usd")]
+pub(crate) fn size(bytes: &[u8]) -> Result<(u32, u32)> {
+    let reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    let known = reader.format().and_then(|_| reader.into_dimensions().ok());
+    let (width, height) = match known {
+        Some(size) => size,
+        None => {
+            let picture = decode(bytes)?;
+            (picture.width(), picture.height())
+        }
     };
     check_size(width, height)?;
-    let columns = width.div_ceil(4) as usize;
-    let size = columns * height.div_ceil(4) as usize * channels * 8;
-    let Some(blocks) = bytes.get(start..).and_then(|data| data.get(..size)) else {
-        return Err(fail!("the DDS file is cut off"));
-    };
-    let value = |x: u32, y: u32, channel: usize| {
-        let block = (y / 4) as usize * columns + (x / 4) as usize;
-        let data = &blocks[(block * channels + channel) * 8..][..8];
-        let (a, b) = (u32::from(data[0]), u32::from(data[1]));
-        let bits = data[2..]
-            .iter()
-            .rev()
-            .fold(0, |bits, byte| bits << 8 | u64::from(*byte));
-        let code = (bits >> ((y % 4 * 4 + x % 4) * 3)) as u32 & 7;
-        let mix = |step: u32, steps: u32| ((steps - step) * a + step * b + steps / 2) / steps;
-        (match (code, a > b) {
-            (0, _) => a,
-            (1, _) => b,
-            (_, true) => mix(code - 1, 7),
-            (6, _) => 0,
-            (7, _) => 255,
-            (_, false) => mix(code - 1, 5),
-        }) as u8
-    };
-    Ok(Some(if channels == 1 {
-        image::GrayImage::from_fn(width, height, |x, y| image::Luma([value(x, y, 0)])).into()
+    Ok((width, height))
+}
+
+/// Decodes an AVIF picture. Its values are taken as they are stored, as glTF
+/// asks for: normal maps and roughness are not colours.
+fn avif(bytes: &[u8]) -> Result<DynamicImage> {
+    let bad = |error| fail!("the AVIF file cannot be read: {error}");
+    let options = heifer::Options::new()
+        .with_max_pixels(1 << 28)
+        .with_max_memory_bytes(3 << 30);
+    let picture = heifer::decode_rgba8(bytes, &options).map_err(bad)?;
+    check_size(picture.width, picture.height)?;
+    let image = RgbaImage::from_raw(picture.width, picture.height, picture.data)
+        .map(DynamicImage::ImageRgba8)
+        .ok_or_else(|| fail!("the AVIF file is incomplete"))?;
+    Ok(if picture.has_alpha {
+        image
     } else {
-        image::RgbImage::from_fn(width, height, |x, y| {
-            let normal = [value(x, y, 0), value(x, y, 1)];
-            let [a, b] = normal.map(|v| f32::from(v) / 127.5 - 1.0);
-            let z = (1.0 - a * a - b * b).max(0.0).sqrt();
-            image::Rgb([normal[0], normal[1], ((z + 1.0) * 127.5).round() as u8])
-        })
-        .into()
-    }))
+        image.to_rgb8().into()
+    })
 }
 
 /// Encodes pixels as PNG.
@@ -221,7 +218,7 @@ fn jpeg(image: &DynamicImage) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn to_linear(value: u8) -> f32 {
+pub(crate) fn to_linear(value: u8) -> f32 {
     let v = f32::from(value) / 255.0;
     if v <= 0.040_45 {
         v / 12.92
@@ -230,7 +227,7 @@ fn to_linear(value: u8) -> f32 {
     }
 }
 
-fn to_srgb(value: f32) -> f32 {
+pub(crate) fn to_srgb(value: f32) -> f32 {
     if value <= 0.003_130_8 {
         value * 12.92
     } else {
@@ -314,7 +311,7 @@ fn shares(from: usize, to: usize) -> Vec<Vec<(usize, f32)>> {
 }
 
 /// A DDS file holding BC7 blocks with all mipmaps.
-fn dds(image: &RgbaImage, role: Role) -> Result<Vec<u8>> {
+fn dds_file(image: &RgbaImage, role: Role) -> Result<Vec<u8>> {
     let (width, height) = image.dimensions();
     let levels = width.max(height).ilog2() + 1;
     let settings = texture_compressor::Settings::new(
@@ -359,20 +356,57 @@ fn dds(image: &RgbaImage, role: Role) -> Result<Vec<u8>> {
     Ok(file)
 }
 
+/// Which way the green channel of the normal maps in the input points.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum NormalMaps {
+    /// glTF says up. For other formats, file names and the pictures decide,
+    /// and the report says what was turned and what is unclear.
+    #[default]
+    Auto,
+    /// Up, as in OpenGL, Blender, Maya, Unity and Godot.
+    Opengl,
+    /// Down, as in DirectX, Unreal and 3ds Max: all of them are turned.
+    Directx,
+}
+
 /// Tells where the green channel of a normal map points: towards 1 when it
 /// points down in the picture (DirectX), towards -1 when it points up (OpenGL
-/// and glTF), around 0 when the picture does not tell. On a bumpy surface the
-/// change of x along y equals the change of y along x, or its opposite.
-fn green_down(picture: &image::RgbImage) -> f64 {
-    let (width, height) = picture.dimensions();
-    if width < 3 || height < 3 {
-        return 0.0;
+/// and glTF), around 0 when the picture does not tell, and gives nothing for a
+/// flat one. On a bumpy surface the change of x along y equals the change of y
+/// along x, or its opposite.
+fn green_down(picture: &image::RgbImage) -> Option<f64> {
+    let mut range = [[255u8, 0]; 2];
+    for pixel in picture.pixels() {
+        for (range, value) in range.iter_mut().zip(pixel.0) {
+            *range = [range[0].min(value), range[1].max(value)];
+        }
     }
-    let at = |x: u32, y: u32, channel: usize| f64::from(picture.get_pixel(x, y).0[channel]);
-    // A quarter million samples are plenty.
-    let step = (u64::from(width) * u64::from(height)).div_ceil(1 << 18) as usize;
+    // Compression moves the values of a flat map a little.
+    if range.iter().all(|[low, high]| high - low <= 4) {
+        return None;
+    }
+    // Grain and compression hide the bumps; averages over a few pixels show
+    // them. Measured on 129 maps published in both directions.
+    let step = (picture.width().min(picture.height()) / 256).max(1);
+    let (width, height) = (picture.width() / step, picture.height() / step);
+    if width < 3 || height < 3 {
+        return Some(0.0);
+    }
+    let mut small = vec![[0.0f64; 2]; width as usize * height as usize];
+    for (x, y, pixel) in picture.enumerate_pixels() {
+        let (x, y) = (x / step, y / step);
+        if x < width && y < height {
+            let sum = &mut small[y as usize * width as usize + x as usize];
+            sum[0] += f64::from(pixel.0[0]);
+            sum[1] += f64::from(pixel.0[1]);
+        }
+    }
+    let at = |x: u32, y: u32, c: usize| small[y as usize * width as usize + x as usize][c];
     let (mut both, mut xs, mut ys) = (0.0, 0.0, 0.0);
-    for y in (1..height - 1).step_by(step) {
+    for y in 1..height - 1 {
         for x in 1..width - 1 {
             let a = at(x, y + 1, 0) - at(x, y - 1, 0);
             let b = at(x + 1, y, 1) - at(x - 1, y, 1);
@@ -381,47 +415,302 @@ fn green_down(picture: &image::RgbImage) -> f64 {
             ys += b * b;
         }
     }
-    if xs > 0.0 && ys > 0.0 {
+    Some(if xs > 0.0 && ys > 0.0 {
         both / (xs * ys).sqrt()
     } else {
         0.0
+    })
+}
+
+/// What the name of a normal map says about its direction: true for down.
+/// Libraries publish both, as in `wall_nor_gl` and `Wall_NormalDX`.
+fn named_direction(name: &str) -> Option<bool> {
+    let name = name.to_lowercase();
+    let says = |long: &str, short: &str| {
+        name.contains(long)
+            || name
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|word| {
+                    word.strip_suffix(short).is_some_and(|rest| {
+                        matches!(rest, "" | "n" | "nor" | "norm" | "normal" | "normals")
+                    })
+                })
+    };
+    match (says("opengl", "gl"), says("directx", "dx")) {
+        (true, false) => Some(false),
+        (false, true) => Some(true),
+        _ => None,
     }
 }
 
-/// Turns normal maps made for DirectX the way glTF wants them. For formats
-/// that do not say which way theirs point. Returns a remark when it did.
-pub fn turn_normal_maps(asset: &mut Asset) -> Result<Option<String>> {
-    /// Below this the direction of a single picture is a guess.
+/// Marks a normal map that was made here from heights and points the right way.
+pub fn mark_made(image: &mut Image) {
+    image.extras = Some(json!(MADE));
+}
+
+const MADE: &str = "meshcook made this normal map";
+
+/// Turns normal maps made for DirectX the way glTF wants them. `known` says
+/// whether the format of the input promises that they already are. Returns
+/// remarks about what was done and what is unclear.
+pub fn turn_normal_maps(asset: &mut Asset, maps: NormalMaps, known: bool) -> Result<Vec<String>> {
+    /// Above this no map of the measured ones was judged wrongly.
     const CLEAR: f64 = 0.2;
+    let mut made = BTreeSet::new();
+    for (index, image) in asset.document.images.iter_mut().enumerate() {
+        if image.extras.as_ref().is_some_and(|extras| extras == MADE) {
+            image.extras = None;
+            made.insert(index);
+        }
+    }
+    if maps == NormalMaps::Opengl || (known && maps == NormalMaps::Auto) {
+        return Ok(Vec::new());
+    }
+    let mut judged = Vec::new();
     let roles = roles(&asset.document);
-    let mut maps = Vec::new();
     for (image, _) in roles.iter().filter(|(_, role)| role.normal) {
-        let bytes = asset.image_bytes(Index::new(*image as u32))?;
+        if made.contains(image) {
+            continue;
+        }
+        let index = Index::<Image>::new(*image as u32);
+        let down = if maps == NormalMaps::Directx {
+            1.0
+        } else {
+            let image = asset.document.get(index)?;
+            let names = [image.name.as_deref(), image.uri.as_deref()];
+            match names.into_iter().flatten().find_map(named_direction) {
+                Some(down) => f64::from(u8::from(down)) * 2.0 - 1.0,
+                None => match decode(&asset.image_bytes(index)?) {
+                    Ok(picture) => match green_down(&picture.to_rgb8()) {
+                        Some(direction) => direction,
+                        None => continue,
+                    },
+                    Err(_) => continue,
+                },
+            }
+        };
+        judged.push((index, down));
+    }
+    let down = judged.iter().filter(|map| map.1 > CLEAR).count();
+    let up = judged.iter().filter(|map| map.1 < -CLEAR).count();
+    let (mut turned, mut unclear) = (0, 0);
+    for (image, direction) in judged {
+        // The maps of one model come from one program: unclear ones follow
+        // the clear ones when those agree.
+        let turn = match direction {
+            _ if direction.abs() > CLEAR => direction > 0.0,
+            _ => up == 0 && down > 0,
+        };
+        unclear += usize::from(direction.abs() <= CLEAR && (up == 0) == (down == 0));
+        if !turn {
+            continue;
+        }
+        let bytes = asset.image_bytes(image)?.into_owned();
         let Ok(picture) = decode(&bytes) else {
             continue;
         };
-        let picture = picture.to_rgb8();
-        maps.push((*image, green_down(&picture), picture));
-    }
-    let down = maps.iter().filter(|map| map.1 > CLEAR).count();
-    let up = maps.iter().filter(|map| map.1 < -CLEAR).count();
-    let mut turned = 0;
-    for (image, direction, mut picture) in maps {
-        // Weak signs count when most clear ones agree.
-        if direction > CLEAR || (direction > 0.02 && down > 2 * up) {
-            for pixel in picture.pixels_mut() {
-                pixel.0[1] = 255 - pixel.0[1];
+        let extension = alternate(gltf_kit::sniff_image(&bytes).unwrap_or_default());
+        if let Some(extension) = extension {
+            // The other picture of the texture is turned as well.
+            if !drop_alternate(&mut asset.document, image, extension) {
+                continue;
             }
-            let bytes = png(&picture.into())?;
-            asset.set_image(Index::new(image as u32), "image/png", &bytes)?;
-            turned += 1;
+        }
+        let mut picture = picture.to_rgb8();
+        for pixel in picture.pixels_mut() {
+            pixel.0[1] = 255 - pixel.0[1];
+        }
+        asset.set_image(image, "image/png", &png(&picture.into())?)?;
+        if let Some(extension) = extension {
+            use_as_source(&mut asset.document, image, extension);
+        }
+        turned += 1;
+    }
+    let mut notes = Vec::new();
+    let mixed = roles.values().filter(|role| role.mixed_normal).count();
+    if mixed > 0 && maps == NormalMaps::Directx {
+        notes.push(format!(
+            "{mixed} normal maps were not turned, as their pictures also hold something else"
+        ));
+    }
+    if turned > 0 && maps == NormalMaps::Auto {
+        notes.push(format!(
+            "{turned} normal maps were made for DirectX; their green channel was turned for glTF \
+             (--normal-maps opengl keeps them)"
+        ));
+    }
+    if unclear > 0 {
+        notes.push(format!(
+            "{unclear} normal maps do not show which way they point and were taken as OpenGL; if \
+             bumps look like dents, use --normal-maps directx"
+        ));
+    }
+    Ok(notes)
+}
+
+/// Pixels of all layers of a texture together: 64 layers of 4096 x 4096.
+const MOST_PAINTED: u64 = 1 << 30;
+
+/// One picture of a layered texture, with how it covers those below.
+pub struct Layer<'a> {
+    /// The picture as a file.
+    pub image: Cow<'a, [u8]>,
+    /// The number `ufbx` gives the blend mode.
+    pub mode: i64,
+    /// How much of it shows, 0 to 1.
+    pub alpha: f32,
+}
+
+/// Paints layers over each other, the first at the bottom, at the size of the
+/// largest. Mixes the stored values, as paint programs do. `None` when a mode
+/// is not one of those that work on each channel, or there is too much to
+/// paint. Only two pictures are in memory at once.
+pub fn flatten(layers: &[Layer]) -> Result<Option<Vec<u8>>> {
+    let Some((bottom, others)) = layers.split_first() else {
+        return Ok(None);
+    };
+    if others.iter().any(|layer| blend(layer.mode).is_none()) {
+        return Ok(None);
+    }
+    let (mut width, mut height) = (0, 0);
+    for layer in layers {
+        let size = match dimensions(&layer.image) {
+            Some(size) => size,
+            None => decode(&layer.image)?.into_rgba8().dimensions(),
+        };
+        (width, height) = (width.max(size.0), height.max(size.1));
+    }
+    check_size(width, height)?;
+    if u64::from(width) * u64::from(height) * layers.len() as u64 > MOST_PAINTED {
+        return Ok(None);
+    }
+    let fit = |layer: &Layer| -> Result<RgbaImage> {
+        let picture = decode(&layer.image)?.into_rgba8();
+        Ok(if picture.dimensions() == (width, height) {
+            picture
+        } else {
+            image::imageops::resize(
+                &picture,
+                width,
+                height,
+                image::imageops::FilterType::Triangle,
+            )
+        })
+    };
+    let mut result = fit(bottom)?;
+    for layer in others {
+        let Some(mix) = blend(layer.mode) else {
+            return Ok(None);
+        };
+        let alpha = layer.alpha.clamp(0.0, 1.0);
+        for (under, over) in result.pixels_mut().zip(fit(layer)?.pixels()) {
+            let share = alpha * f32::from(over[3]) / 255.0;
+            for channel in 0..3 {
+                let [a, b] = [over[channel], under[channel]].map(|v| f32::from(v) / 255.0);
+                let mixed = b + (mix(a, b).clamp(0.0, 1.0) - b) * share;
+                under[channel] = (mixed * 255.0).round() as u8;
+            }
+            let below = f32::from(under[3]);
+            under[3] = (below + (255.0 - below) * share).round() as u8;
         }
     }
-    Ok((turned > 0).then(|| {
-        format!(
-            "{turned} normal maps looked made for DirectX; their green channel was turned for glTF"
-        )
-    }))
+    png(&result.into()).map(Some)
+}
+
+/// The colour a layer `a` gives over `b`, per channel.
+fn blend(mode: i64) -> Option<fn(f32, f32) -> f32> {
+    fn burn(a: f32, b: f32) -> f32 {
+        if a > 0.0 {
+            1.0 - ((1.0 - b) / a).min(1.0)
+        } else {
+            0.0
+        }
+    }
+    fn dodge(a: f32, b: f32) -> f32 {
+        if a < 1.0 {
+            b / (1.0 - a)
+        } else {
+            f32::from(u8::from(b > 0.0))
+        }
+    }
+    fn hard(a: f32, b: f32) -> f32 {
+        if a <= 0.5 {
+            2.0 * a * b
+        } else {
+            1.0 - 2.0 * (1.0 - a) * (1.0 - b)
+        }
+    }
+    Some(match mode {
+        // Translucent, over and replace: the picture covers what is below.
+        0 | 4 | 5 => |a, _| a,
+        1 | 14 => |a, b| a + b,
+        2 => |a, b| a * b,
+        3 => |a, b| 2.0 * a * b,
+        7 => f32::min,
+        8 => burn,
+        9 => |a, b| a + b - 1.0,
+        11 => f32::max,
+        12 => |a, b| 1.0 - (1.0 - a) * (1.0 - b),
+        13 => dodge,
+        16 => |a, b| {
+            if a <= 0.5 {
+                b - (1.0 - 2.0 * a) * b * (1.0 - b)
+            } else {
+                let d = if b <= 0.25 {
+                    ((16.0 * b - 12.0) * b + 4.0) * b
+                } else {
+                    b.sqrt()
+                };
+                b + (2.0 * a - 1.0) * (d - b)
+            }
+        },
+        17 => hard,
+        18 => |a, b| {
+            if a <= 0.5 {
+                burn(2.0 * a, b)
+            } else {
+                dodge(2.0 * a - 1.0, b)
+            }
+        },
+        19 => |a, b| b + 2.0 * a - 1.0,
+        20 => |a, b| {
+            if a <= 0.5 {
+                b.min(2.0 * a)
+            } else {
+                b.max(2.0 * a - 1.0)
+            }
+        },
+        21 => |a, b| f32::from(u8::from(a + b >= 1.0)),
+        22 => |a, b| (a - b).abs(),
+        23 => |a, b| a + b - 2.0 * a * b,
+        24 => |a, b| b - a,
+        25 => |a, b| if a > 0.0 { b / a } else { 1.0 },
+        30 => |a, b| hard(b, a),
+        _ => return None,
+    })
+}
+
+/// The depth of a height map when nothing says it, for [`heights_to_normals`]:
+/// slopes of 45 degrees where the brightness changes by a quarter within a
+/// hundredth of the picture.
+pub const BUMP_DEPTH: f32 = 0.04;
+
+/// Turns a picture of heights into a normal map. `depth` is the difference
+/// between black and white, in widths of the picture.
+pub fn heights_to_normals(bytes: &[u8], depth: f32) -> Result<Vec<u8>> {
+    let heights = decode(bytes)?.to_luma32f();
+    let (width, height) = heights.dimensions();
+    let at = |x: u32, y: u32| heights.get_pixel(x % width, y % height).0[0];
+    // Slopes over the pixel on either side; pictures mostly repeat.
+    let scale = depth * width as f32 / 2.0;
+    let normals = image::RgbImage::from_fn(width, height, |x, y| {
+        let along = at(x + 1, y) - at(x + width - 1, y);
+        let down = at(x, y + 1) - at(x, y + height - 1);
+        // Rows count downwards, green points up.
+        let normal = glam::Vec3::new(-along * scale, down * scale, 1.0).normalize();
+        image::Rgb(normal.to_array().map(|v| ((v + 1.0) * 127.5).round() as u8))
+    });
+    png(&normals.into())
 }
 
 /// Resizes and converts the textures of an asset. Returns remarks about
@@ -468,11 +757,22 @@ pub fn process(
         {
             continue;
         }
-        if matches!(mime, "image/avif" | "image/vnd-ms.dds") {
-            notes.push(format!(
-                "{name} was left as it is: {mime} cannot be converted"
-            ));
-            continue;
+        let alternate = match mime {
+            "image/avif" => Some("EXT_texture_avif"),
+            "image/vnd-ms.dds" => Some("MSFT_texture_dds"),
+            _ => None,
+        };
+        if let Some(extension) = alternate {
+            let kept = format == TextureFormat::Keep
+                || format == TextureFormat::Dds && mime == "image/vnd-ms.dds";
+            if kept && small {
+                continue;
+            }
+            // Where a texture also has a picture every program reads, that one
+            // is converted and this one would no longer match it.
+            if !drop_alternate(&mut asset.document, index, extension) {
+                continue;
+            }
         }
         let picture = match decode(&bytes) {
             Ok(picture) => picture,
@@ -485,6 +785,9 @@ pub fn process(
         let largest = width.max(height);
         let limit = max_size.unwrap_or(largest);
         let resized = largest > limit;
+        if alternate.is_some() && format == TextureFormat::Keep && !resized {
+            continue;
+        }
         let picture = if resized {
             let size = |side: u32| {
                 (u64::from(side) * u64::from(limit)).div_ceil(u64::from(largest)) as u32
@@ -534,15 +837,8 @@ pub fn process(
                 _ => png(&picture)?,
             };
             asset.set_image(index, common, &encoded)?;
-            if common != mime {
-                for (kind, extension) in [
-                    ("image/webp", "EXT_texture_webp"),
-                    ("image/ktx2", ktx::EXTENSION),
-                ] {
-                    if mime == kind {
-                        use_as_source(&mut asset.document, index, extension);
-                    }
-                }
+            if let Some(extension) = self::alternate(mime).filter(|_| common != mime) {
+                use_as_source(&mut asset.document, index, extension);
             }
         }
         if format == TextureFormat::Dds {
@@ -553,12 +849,50 @@ pub fn process(
             if (whole(w), whole(h)) != (w, h) {
                 rgba = shrink(&rgba, whole(w), whole(h), role);
             }
-            let encoded = dds(&rgba, role)?;
+            let encoded = dds_file(&rgba, role)?;
             add_dds(asset, index, &encoded);
         }
     }
     basis_pictures.finish(asset)?;
     Ok(notes)
+}
+
+/// The extension through which a texture has a picture of this kind, when not
+/// every program reads it.
+fn alternate(mime: &str) -> Option<&'static str> {
+    Some(match mime {
+        "image/webp" => "EXT_texture_webp",
+        "image/avif" => "EXT_texture_avif",
+        "image/vnd-ms.dds" => "MSFT_texture_dds",
+        "image/ktx2" => ktx::EXTENSION,
+        _ => return None,
+    })
+}
+
+/// Removes `image` from the textures that have another picture besides it.
+/// Tells whether a texture still needs it.
+fn drop_alternate(doc: &mut Document, image: Index<Image>, extension: &str) -> bool {
+    let mut needed = false;
+    let mut remaining = false;
+    for texture in &mut doc.textures {
+        let source = texture
+            .extensions
+            .get(extension)
+            .and_then(|payload| payload.get("source")?.as_u64());
+        if source == Some(u64::from(image.raw())) {
+            if texture.source.is_some_and(|other| other != image) {
+                texture.extensions.shift_remove(extension);
+            } else {
+                needed = true;
+            }
+        }
+        needed |= texture.source == Some(image);
+        remaining |= texture.extensions.contains_key(extension);
+    }
+    if !remaining {
+        doc.forget_extension(extension);
+    }
+    needed
 }
 
 /// Makes textures that took `image` through an extension use it directly.
@@ -689,6 +1023,7 @@ pub fn looks_like_normals(bytes: &[u8]) -> bool {
         Role {
             color: false,
             normal: false,
+            mixed_normal: false,
             alpha: false,
         },
     );
@@ -705,6 +1040,7 @@ mod tests {
     const DATA: Role = Role {
         color: false,
         normal: false,
+        mixed_normal: false,
         alpha: false,
     };
 
@@ -712,6 +1048,35 @@ mod tests {
         RgbaImage::from_fn(8, 8, |x, y| {
             image::Rgba(if (x + y) % 2 == 0 { a } else { b })
         })
+    }
+
+    #[test]
+    fn an_avif_picture_tells_its_size() {
+        let avif = include_bytes!("../tests/data/small.avif");
+        let picture = decode(avif).unwrap();
+        let size = (picture.width(), picture.height());
+        assert_eq!(dimensions(avif), Some(size));
+        assert_eq!(dimensions(&avif[..40]), None);
+    }
+
+    #[test]
+    fn too_many_large_layers_are_not_painted() {
+        let small = png(&checker([255; 4], [0; 4]).into()).unwrap();
+        // Says that it has 16384 x 16384 pixels, and holds only a few.
+        let mut large = small.clone();
+        for start in [16, 20] {
+            large[start..start + 4].copy_from_slice(&16384u32.to_be_bytes());
+        }
+        let layers = |image: &[u8], count: usize| -> Vec<Layer<'static>> {
+            let layer = || Layer {
+                image: image.to_vec().into(),
+                mode: 0,
+                alpha: 1.0,
+            };
+            (0..count).map(|_| layer()).collect()
+        };
+        assert!(flatten(&layers(&small, 5)).unwrap().is_some());
+        assert!(flatten(&layers(&large, 5)).unwrap().is_none());
     }
 
     #[test]
@@ -748,9 +1113,69 @@ mod tests {
             })
         };
         // Rows count downwards: up is where the row gets smaller.
-        assert!(green_down(&bumps(1.0)) < -0.9);
-        assert!(green_down(&bumps(-1.0)) > 0.9);
-        assert_eq!(green_down(&image::RgbImage::new(64, 64)), 0.0);
+        assert!(green_down(&bumps(1.0)).unwrap() < -0.9);
+        assert!(green_down(&bumps(-1.0)).unwrap() > 0.9);
+        assert_eq!(green_down(&image::RgbImage::new(64, 64)), None);
+        let rows = image::RgbImage::from_fn(64, 64, |_, y| image::Rgb([128, y as u8 * 4, 200]));
+        assert_eq!(green_down(&rows), Some(0.0));
+    }
+
+    #[test]
+    fn names_tell_the_direction() {
+        for (name, down) in [
+            ("brick_wall_nor_gl_1k.jpg", Some(false)),
+            ("Bricks012_1K-JPG_NormalDX.jpg", Some(true)),
+            ("chair_Normal_DirectX.png", Some(true)),
+            ("chair_Normal_OpenGL.png", Some(false)),
+            ("mudguard_angle.png", None),
+            ("normal.png", None),
+        ] {
+            assert_eq!(named_direction(name), down, "{name}");
+        }
+    }
+
+    #[test]
+    fn layers_cover_what_is_below() {
+        let plain = |color: [u8; 4], size: u32| {
+            DynamicImage::from(RgbaImage::from_pixel(size, size, image::Rgba(color)))
+        };
+        let layer = |picture: DynamicImage, mode, alpha| Layer {
+            image: png(&picture).unwrap().into(),
+            mode,
+            alpha,
+        };
+        let of = |layers: &[Layer]| {
+            let picture = decode(&flatten(layers).unwrap().unwrap()).unwrap();
+            assert_eq!((picture.width(), picture.height()), (4, 4));
+            picture.to_rgba8().get_pixel(1, 2).0
+        };
+        let bottom = || layer(plain([200, 100, 50, 255], 4), 0, 1.0);
+        // Multiplied, then a half clear red over it at half strength.
+        assert_eq!(
+            of(&[bottom(), layer(plain([128, 128, 128, 255], 2), 2, 1.0)]),
+            [100, 50, 25, 255]
+        );
+        assert_eq!(
+            of(&[bottom(), layer(plain([255, 0, 0, 128], 4), 4, 0.5)]),
+            [214, 75, 37, 255]
+        );
+        let hue = [bottom(), layer(plain([1, 2, 3, 255], 4), 26, 1.0)];
+        assert!(flatten(&hue).unwrap().is_none());
+    }
+
+    #[test]
+    fn heights_become_slopes() {
+        // A ridge along the picture: brightest at row 16.
+        let ridge = image::GrayImage::from_fn(32, 32, |_, y| {
+            image::Luma([255 - 15 * y.abs_diff(16) as u8])
+        });
+        let map = heights_to_normals(&png(&ridge.into()).unwrap(), 0.05).unwrap();
+        let map = decode(&map).unwrap().to_rgb8();
+        // Above the ridge the surface faces up, below it down.
+        let green = |y: u32| map.get_pixel(5, y).0[1];
+        // 15 of 255 per pixel, at 32 pixels and a depth of 0.05: a slope of 0.094.
+        assert!(green(8).abs_diff(139) < 2 && green(24).abs_diff(116) < 2);
+        assert_eq!(map.get_pixel(5, 16).0, [128, 128, 255]);
     }
 
     #[test]

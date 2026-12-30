@@ -4,8 +4,11 @@
 //! what the command line and the MCP server offer; the other modules do the
 //! work on a [`gltf_kit::Asset`].
 
+pub mod bake;
 pub mod collider;
 pub mod commands;
+pub mod dds;
+mod edit;
 pub mod error;
 pub mod geometry;
 pub mod hull;
@@ -14,7 +17,10 @@ pub mod ktx;
 pub mod lod;
 pub mod mcp;
 pub mod quantize;
+pub mod repair;
 pub mod scene;
 pub mod stats;
 pub mod surface;
 pub mod texture;
+pub mod unwrap;
+pub mod usdz;

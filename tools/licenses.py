@@ -3,7 +3,8 @@
 
     tools/licenses.py [TARGET] > LICENSES.txt
 
-Crates without a licence file are listed with their licence and address, and
+Packages that leave out their own licence have it in tools/licences. Other
+crates without a licence file are listed with their licence and address, and
 named on the error output.
 """
 
@@ -43,6 +44,9 @@ for package in sorted((packages[index] for index in used), key=lambda p: p["name
     files += [f for inner in folders for f in inner.iterdir() if f.is_file()]
     # The licences of C sources that a crate brings along.
     files += [f for f in folder.glob("*/*") if f.is_file() and f.name.lower().startswith(NAMES)]
+    own = pathlib.Path(__file__).parent / "licences" / f"{package['name']}.txt"
+    if own.is_file():
+        files.append(own)
     files = list(dict.fromkeys(files))
     if not files:
         missing.append(name)

@@ -3,7 +3,8 @@
 //! Vertices are only ever dropped, never moved or blended, so skins, morph
 //! targets and custom attributes stay exact.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -14,7 +15,10 @@ use meshoptimizer_rs as mesh;
 
 use crate::error::{fail, Result};
 use crate::scene::{largest_scale, Scene};
+use crate::stats::pieces;
 use crate::surface::{threads, Surface};
+
+mod plates;
 
 /// Where a vertex stream belongs in a primitive.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +77,31 @@ struct Geometry {
     values: Vec<f32>,
     weights: Vec<f32>,
     flags: Vec<VertexFlags>,
+    /// Vertices that hold the form of small round details.
+    anchors: Vec<u32>,
+    /// Whether it has texture coordinates or colours.
+    pictured: bool,
+    /// The number of the connected piece each vertex belongs to.
+    pieces: Vec<u32>,
+    /// One vertex of each piece.
+    of_piece: Vec<u32>,
+}
+
+/// Triangles are only evened out below this share of the original ones.
+const EVEN_SHARE: f64 = 0.2;
+
+/// A mesh with this many triangles left has small ones anyway.
+const EVEN_TRIANGLES: f64 = 5000.0;
+
+/// How far simplification may go.
+#[derive(Clone, Copy)]
+struct Freedom {
+    /// Small round details may lose their form.
+    details: bool,
+    /// Small separate pieces may go.
+    pieces: bool,
+    /// The share of the original's triangles that is wanted.
+    share: f64,
 }
 
 /// One level of detail of the whole file.
@@ -84,6 +113,11 @@ pub struct Level {
     pub deviation: f64,
     /// The same as a share of the mesh's own size.
     pub deviation_share: f64,
+    /// Triangles on thin parts that lie on the other side, though they were
+    /// apart.
+    pub touching: usize,
+    /// Triangles that keep thin parts apart, beyond those asked for.
+    pub extra: u64,
     /// Indices per geometry.
     indices: Vec<Vec<u32>>,
 }
@@ -245,6 +279,8 @@ impl Geometries {
             triangles: self.triangles(),
             deviation: 0.0,
             deviation_share: 0.0,
+            touching: 0,
+            extra: 0,
             indices: self.list.iter().map(|g| g.indices.clone()).collect(),
         }
     }
@@ -256,7 +292,7 @@ impl Geometries {
     /// The simplifier estimates its error from the slopes it changes and
     /// misses thin parts that get shorter. So distances are measured, and the
     /// limit of the estimate is searched for each mesh that is off too far.
-    pub fn reduce(&self, from: &Level, target: Target) -> Result<Level> {
+    fn reduce_all(&self, from: &Level, target: Target) -> Result<Level> {
         if from.triangles <= target.triangles {
             return Ok(from.clone());
         }
@@ -269,13 +305,11 @@ impl Geometries {
         let lengths = |parts: &[(Vec<u32>, f64)]| -> Vec<usize> {
             parts.iter().map(|part| part.0.len()).collect()
         };
-        // Small separate pieces, such as lamps and screws, only go when the
-        // triangles cannot be saved elsewhere.
-        for remove_pieces in [false, true] {
+        for freedom in self.freedoms(target) {
             let mut caps: Vec<f64> = self.list.iter().map(|g| g.world_size() * limit).collect();
             let mut ranges = vec![(0.0f64, f64::INFINITY); self.list.len()];
             for _ in 0..6 {
-                let results = self.simplify(from, target.triangles, &caps, remove_pieces)?;
+                let results = self.simplify(from, target.triangles, &caps, freedom)?;
                 let shares =
                     self.each(|index, geometry| Ok(geometry.deviation(&results[index].0)))?;
                 let mut parts = Vec::with_capacity(results.len());
@@ -318,6 +352,24 @@ impl Geometries {
         Ok(self.level(best))
     }
 
+    /// What simplification tries one after the other. Small round details keep
+    /// their form, and small separate pieces, such as lamps and screws, only
+    /// go when the triangles cannot be saved elsewhere.
+    fn freedoms(&self, target: Target) -> Vec<Freedom> {
+        // Every anchor takes about two triangles.
+        let anchors: Vec<usize> = self.list.iter().map(|g| g.anchors.len() * 3).collect();
+        let anchors = self.total(&anchors);
+        let keep_details = anchors > 0 && anchors <= target.triangles / 8;
+        let steps = [(false, false), (true, false), (true, true)];
+        let steps = steps.into_iter().skip(usize::from(!keep_details));
+        let freedom = |(details, pieces)| Freedom {
+            details,
+            pieces,
+            share: target.triangles as f64 / self.triangles().max(1) as f64,
+        };
+        steps.map(freedom).collect()
+    }
+
     /// Simplifies all meshes with one error limit, so that detail goes where
     /// it is seen and not the same share to each. `caps` limits each mesh, in
     /// world units. Returns indices and estimated errors.
@@ -326,11 +378,12 @@ impl Geometries {
         from: &Level,
         triangles: u64,
         caps: &[f64],
-        remove_pieces: bool,
+        freedom: Freedom,
     ) -> Result<Vec<(Vec<u32>, f64)>> {
         let run = |index: usize, count: usize, error: f64| {
             let error = error.min(caps[index]);
-            self.list[index].simplify(&from.indices[index], count, error, remove_pieces)
+            let (indices, geometry) = (&from.indices[index], &self.list[index]);
+            geometry.simplify(indices, &geometry.flags, count, error, freedom)
         };
         let count = |results: &[(Vec<u32>, f64)]| {
             self.total(&results.iter().map(|r| r.0.len()).collect::<Vec<_>>())
@@ -385,6 +438,8 @@ impl Geometries {
             triangles: self.total(&lengths),
             deviation: metres.fold(0.0, f64::max),
             deviation_share: shares.fold(0.0, f64::max),
+            touching: 0,
+            extra: 0,
             indices: parts.into_iter().map(|part| part.0).collect(),
         }
     }
@@ -514,10 +569,17 @@ impl Geometry {
             return 0.0;
         }
         let count = (self.indices.len() + 300).min(30_000);
+        // The points that are measured can miss a small piece altogether.
+        let gone = self.gone(indices);
         let distances = self.poses.iter().map(|pose| {
             let original = pose.surface.get_or_init(|| pose.surface(&self.indices));
-            let distance = original.separation(&pose.surface(indices), count);
-            distance.map_or(0.0, |(largest, _)| f64::from(largest))
+            let other = pose.surface(indices);
+            let distance = original.separation(&other, count);
+            let distance = distance.map_or(0.0, |(largest, _)| largest);
+            let point = |vertex: &u32| Vec3::from_array(pose.positions[*vertex as usize]);
+            let points: Vec<Vec3> = gone.iter().map(point).collect();
+            let all = other.distances(&points).into_iter();
+            f64::from(all.filter(|d| d.is_finite()).fold(distance, f32::max))
         });
         distances.fold(0.0, f64::max) / self.size
     }
@@ -526,19 +588,26 @@ impl Geometry {
     fn simplify(
         &self,
         indices: &[u32],
+        flags: &[VertexFlags],
         count: usize,
         error: f64,
-        remove_pieces: bool,
+        freedom: Freedom,
     ) -> Result<(Vec<u32>, f64)> {
         let scale = if self.scale > 0.0 { self.scale } else { 1.0 };
         let mut workspace = Workspace::default();
+        let mut flags = Cow::Borrowed(flags);
+        if !freedom.details && !self.anchors.is_empty() {
+            for vertex in &self.anchors {
+                flags.to_mut()[*vertex as usize] |= VertexFlags::LOCK;
+            }
+        }
         let mut run = |count: usize, error: f64, options: SimplifyOptions| {
             mesh::simplify_with_attributes(
                 indices,
                 mesh::Positions::from_packed(&self.positions),
                 self.attributes()?,
                 &self.weights,
-                Some(&self.flags),
+                Some(&flags),
                 SimplifySettings {
                     target_index_count: count.min(indices.len()),
                     target_error: (error / scale).min(1e30) as f32,
@@ -548,10 +617,22 @@ impl Geometry {
             )
         };
         let mut options = SimplifyOptions::PERMISSIVE;
-        if remove_pieces {
+        let even = self.even(freedom.share);
+        options |= even;
+        if freedom.pieces {
             options |= SimplifyOptions::PRUNE;
         }
-        let result = run(count, error, options)?;
+        let mut result = run(count, error, options)?;
+        // Even triangles come at the price of small pieces, whose triangles
+        // are the smallest.
+        let gone = self.gone(&result.indices).len();
+        let evened = even != SimplifyOptions::EMPTY && !freedom.pieces;
+        if evened && gone > self.gone(indices).len() {
+            let plain = run(count, error, SimplifyOptions::PERMISSIVE)?;
+            if self.gone(&plain.indices).len() < gone {
+                result = plain;
+            }
+        }
         if !result.indices.is_empty() {
             return Ok((result.indices, f64::from(result.error) * scale));
         }
@@ -561,6 +642,29 @@ impl Geometry {
             return Ok((coarse.indices, f64::from(coarse.error) * scale));
         }
         Ok((indices[..3].to_vec(), f64::MAX))
+    }
+
+    /// Asks for triangles of even size where pictures would shift on uneven
+    /// ones: when `share` leaves few and large triangles. Elsewhere the shape
+    /// would only get less exact.
+    fn even(&self, share: f64) -> SimplifyOptions {
+        let left = (self.indices.len() / 3) as f64 * share;
+        if self.pictured && share < EVEN_SHARE && left < EVEN_TRIANGLES {
+            SimplifyOptions::REGULARIZE
+        } else {
+            SimplifyOptions::EMPTY
+        }
+    }
+
+    /// A vertex of each separate piece that has none of these triangles.
+    fn gone(&self, indices: &[u32]) -> Vec<u32> {
+        let mut here = vec![false; self.of_piece.len()];
+        for index in indices {
+            here[self.pieces[*index as usize] as usize] = true;
+        }
+        let pieces = self.of_piece.iter().zip(here);
+        let gone = pieces.filter(|(_, here)| !here);
+        gone.map(|(vertex, _)| *vertex).collect()
     }
 
     fn attributes(&self) -> Result<mesh::Attributes<'_>, mesh::Error> {
@@ -639,18 +743,29 @@ fn read(asset: &Asset, primitive: &Primitive, mut indices: Vec<u32>) -> Result<G
     }
     let position = primitive.attributes["POSITION"];
     let count = asset.document.get(position)?.count as usize;
-    let mut streams = Vec::with_capacity(slots.len());
-    for (slot, accessor) in slots {
-        let format = asset.format(accessor)?;
-        let data = asset.packed(accessor)?.into_owned();
-        if data.len() != count * format.size() {
-            return Err(fail!("the attributes of a mesh have different counts"));
-        }
-        streams.push(Stream { slot, format, data });
-    }
     if let Some(index) = indices.iter().find(|index| **index as usize >= count) {
         return Err(fail!("a mesh uses vertex {index} of {count}"));
     }
+    // Parts of a mesh often share one long list of vertices; each reads its own.
+    let mut own = indices.clone();
+    own.sort_unstable();
+    own.dedup();
+    if own.len() < count {
+        for index in &mut indices {
+            *index = own.partition_point(|vertex| vertex < index) as u32;
+        }
+    }
+    let mut streams = Vec::with_capacity(slots.len());
+    for (slot, accessor) in slots {
+        let format = asset.format(accessor)?;
+        let data = asset.packed(accessor)?;
+        if data.len() != count * format.size() {
+            return Err(fail!("the attributes of a mesh have different counts"));
+        }
+        let data = pick(&data, format.size(), &own);
+        streams.push(Stream { slot, format, data });
+    }
+    let count = own.len();
 
     // Weld vertices that are equal in every stream.
     let record: usize = streams.iter().map(|stream| stream.format.size()).sum();
@@ -673,7 +788,7 @@ fn read(asset: &Asset, primitive: &Primitive, mut indices: Vec<u32>) -> Result<G
     }
 
     // Triangles without area hide the topology from the simplifier.
-    let positions = asset.read_vectors::<3>(position)?;
+    let positions = pick(&asset.read_vectors::<3>(position)?, 1, &own);
     if positions.iter().flatten().any(|value| !value.is_finite()) {
         return Err(fail!("a mesh has positions that are not finite"));
     }
@@ -694,9 +809,8 @@ fn read(asset: &Asset, primitive: &Primitive, mut indices: Vec<u32>) -> Result<G
         .iter()
         .map(|index| Vec3::from_array(positions[*index as usize]));
     let size = crate::scene::bounds(used).map_or(0.0, |(low, high)| f64::from(low.distance(high)));
-    let (values, weights) = attribute_values(asset, primitive, &positions)?;
-    let flags = seam_flags(asset, primitive, &positions, &indices)?;
-    // Parts of a mesh often share one long list of vertices; each keeps its own.
+    let (values, weights) = attribute_values(asset, primitive, &positions, &own)?;
+    let (flags, anchors) = seams(asset, primitive, &positions, &indices, &own)?;
     let mut used = indices.clone();
     used.sort_unstable();
     used.dedup();
@@ -713,9 +827,31 @@ fn read(asset: &Asset, primitive: &Primitive, mut indices: Vec<u32>) -> Result<G
     let positions = pick(&positions, 1, &used);
     let values = pick(&values, weights.len(), &used);
     let flags = pick(&flags, 1, &used);
+    let anchors = anchors.iter().map(|v| places[*v as usize]).collect();
+    let mut first: HashMap<[u32; 3], u32> = HashMap::new();
+    let points = positions.iter().zip(0..);
+    let points = points.map(|(p, vertex)| {
+        // Adding zero makes -0 and 0 the same.
+        *first
+            .entry(p.map(|v| (v + 0.0).to_bits()))
+            .or_insert(vertex)
+    });
+    let points: Vec<u32> = points.collect();
+    let corner = |index: u32| points[index as usize];
+    let triangles = indices.as_chunks::<3>().0.iter().map(|t| t.map(corner));
+    let labels = pieces(points.len(), triangles);
+    let mut of_piece = Vec::new();
+    let mut numbers: HashMap<u32, u32> = HashMap::new();
+    let pieces = points.iter().zip(0..).map(|(point, vertex)| {
+        *numbers.entry(labels[*point as usize]).or_insert_with(|| {
+            of_piece.push(vertex);
+            of_piece.len() as u32 - 1
+        })
+    });
+    let pieces = pieces.collect();
 
     let mut poses = vec![Pose::new(positions.clone())];
-    for (deltas, _) in morphs(asset, primitive)?.into_iter().take(4) {
+    for (deltas, _) in morphs(asset, primitive, &own)?.into_iter().take(4) {
         let deltas = pick(deltas.as_chunks::<3>().0, 1, &used);
         let moved = positions.iter().zip(&deltas);
         let moved = moved.map(|(p, d)| [p[0] + d[0], p[1] + d[1], p[2] + d[2]]);
@@ -733,21 +869,31 @@ fn read(asset: &Asset, primitive: &Primitive, mut indices: Vec<u32>) -> Result<G
         values,
         weights,
         flags,
+        anchors,
+        pictured: ["TEXCOORD_0", "COLOR_0"]
+            .iter()
+            .any(|name| primitive.attributes.contains_key(*name)),
+        pieces,
+        of_piece,
     })
 }
 
 /// The values of some vertices that have `size` values each.
 fn pick<T: Copy>(values: &[T], size: usize, vertices: &[u32]) -> Vec<T> {
-    let of = |vertex: &u32| &values[*vertex as usize * size..][..size];
-    vertices.iter().flat_map(of).copied().collect()
+    let mut picked = Vec::with_capacity(vertices.len() * size);
+    for vertex in vertices {
+        picked.extend_from_slice(&values[*vertex as usize * size..][..size]);
+    }
+    picked
 }
 
-/// The offsets of each morph target that moves something, largest first.
-fn morphs(asset: &Asset, primitive: &Primitive) -> Result<Vec<(Vec<f32>, f32)>> {
+/// The offsets of each morph target that moves something, largest first, for
+/// the listed vertices.
+fn morphs(asset: &Asset, primitive: &Primitive, own: &[u32]) -> Result<Vec<(Vec<f32>, f32)>> {
     let mut morphs: Vec<(Vec<f32>, f32)> = Vec::new();
     for target in &primitive.targets {
         if let Some(accessor) = target.get("POSITION") {
-            let deltas = asset.read_floats(*accessor)?;
+            let deltas = pick(&asset.read_vectors::<3>(*accessor)?, 1, own).into_flattened();
             let largest = deltas.iter().fold(0.0, |most: f32, v| most.max(v.abs()));
             if largest > 0.0 {
                 morphs.push((deltas, largest));
@@ -759,11 +905,13 @@ fn morphs(asset: &Asset, primitive: &Primitive) -> Result<Vec<(Vec<f32>, f32)>> 
 }
 
 /// Normals, colours, texture coordinates and the largest morph targets as
-/// the simplifier weighs them against a position error of the mesh's size.
+/// the simplifier weighs them against a position error of the mesh's size,
+/// for the listed vertices, which are at `positions`.
 fn attribute_values(
     asset: &Asset,
     primitive: &Primitive,
     positions: &[[f32; 3]],
+    own: &[u32],
 ) -> Result<(Vec<f32>, Vec<f32>)> {
     /// The most the simplifier takes.
     const MOST: usize = 32;
@@ -785,7 +933,8 @@ fn attribute_values(
             return Ok(None);
         };
         let components = asset.format(*accessor)?.element.components();
-        Ok(Some((asset.read_floats(*accessor)?, components)))
+        let values = pick(&asset.read_floats(*accessor)?, components, own);
+        Ok(Some((values, components)))
     };
     if let Some((normals, components)) = floats("NORMAL")? {
         parts.push((normals, components, 0.5));
@@ -800,7 +949,7 @@ fn attribute_values(
     }
     let size = extent(positions.as_flattened(), 3);
     if size > 0.0 {
-        let morphs = morphs(asset, primitive)?.into_iter();
+        let morphs = morphs(asset, primitive, own)?.into_iter();
         parts.extend(morphs.map(|(deltas, _)| (deltas, 3, 1.0 / size)));
     }
 
@@ -821,24 +970,26 @@ fn attribute_values(
     Ok((interleaved, weights))
 }
 
-/// Protects the places where texture coordinates or colours are cut. Edges
-/// that are hard only in their normals may still collapse.
-fn seam_flags(
+/// Protects the places where texture coordinates or colours are cut, and finds
+/// the anchors of the small details between them. Edges that are hard only in
+/// their normals may still collapse.
+fn seams(
     asset: &Asset,
     primitive: &Primitive,
     positions: &[[f32; 3]],
     indices: &[u32],
-) -> Result<Vec<VertexFlags>> {
+    own: &[u32],
+) -> Result<(Vec<VertexFlags>, Vec<u32>)> {
     let mut cuts: Vec<(Vec<u8>, usize)> = Vec::new();
     for (name, accessor) in &primitive.attributes {
         if name.starts_with("TEXCOORD_") || name.starts_with("COLOR_") {
             let size = asset.format(*accessor)?.size();
-            cuts.push((asset.packed(*accessor)?.into_owned(), size));
+            cuts.push((pick(&asset.packed(*accessor)?, size, own), size));
         }
     }
     let mut flags = vec![VertexFlags::EMPTY; positions.len()];
     if cuts.is_empty() {
-        return Ok(flags);
+        return Ok((flags, Vec::new()));
     }
     let cut = |a: u32, b: u32| {
         let of = |v: u32, size: usize| v as usize * size..(v as usize + 1) * size;
@@ -854,8 +1005,92 @@ fn seam_flags(
             seams.extend([known, *index]);
         }
     }
-    for vertex in seams {
-        flags[vertex as usize] |= VertexFlags::PROTECT;
+    for vertex in &seams {
+        flags[*vertex as usize] |= VertexFlags::PROTECT;
     }
-    Ok(flags)
+    if seams.is_empty() {
+        return Ok((flags, Vec::new()));
+    }
+    // One number for the vertices of a place that are not cut apart.
+    let mut places: HashMap<Vec<u8>, u32> = HashMap::new();
+    let mut joined = Vec::with_capacity(indices.len());
+    for index in indices {
+        let vertex = *index as usize;
+        let place = positions[vertex]
+            .iter()
+            .flat_map(|v| (v + 0.0).to_le_bytes());
+        let mut key: Vec<u8> = place.collect();
+        for (data, size) in &cuts {
+            key.extend(&data[vertex * size..(vertex + 1) * size]);
+        }
+        joined.push(*places.entry(key).or_insert(*index));
+    }
+    let anchors = anchors(positions, joined.as_chunks::<3>().0);
+    Ok((flags, anchors))
+}
+
+/// Eight points on the outline of every round detail: an area that is cut out
+/// of the texture, such as the lens of a lamp. Without them it would lose its
+/// form long before the shape around it changes.
+fn anchors(positions: &[[f32; 3]], triangles: &[[u32; 3]]) -> Vec<u32> {
+    const POINTS: usize = 8;
+    /// The area as a share of a circle with the same outline: 0.79 for a
+    /// square, 0.95 for eight corners.
+    const ROUND: f32 = 0.88;
+    let place = |v: u32| Vec3::from_array(positions[v as usize]);
+    let labels = pieces(positions.len(), triangles.iter().copied());
+    let mut edges: HashMap<(u32, u32), bool> = HashMap::new();
+    let mut areas: HashMap<u32, f32> = HashMap::new();
+    for triangle in triangles {
+        let [a, b, c] = *triangle;
+        let area = (place(b) - place(a)).cross(place(c) - place(a)).length() / 2.0;
+        *areas.entry(labels[a as usize]).or_default() += area;
+        for edge in [(a, b), (b, c), (c, a)] {
+            edges.insert(edge, true);
+        }
+    }
+    // The outline: edges with a triangle on one side only.
+    let mut next: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut counts: HashMap<u32, usize> = HashMap::new();
+    for (a, b) in edges.keys() {
+        if !edges.contains_key(&(*b, *a)) {
+            next.insert(*a, *b);
+            *counts.entry(labels[*a as usize]).or_default() += 1;
+        }
+    }
+    let mut result = Vec::new();
+    let mut done: HashSet<u32> = HashSet::new();
+    for start in next.keys() {
+        let label = labels[*start as usize];
+        if !done.insert(label) {
+            continue;
+        }
+        let mut outline = vec![*start];
+        while let Some(point) = outline.last().and_then(|last| next.get(last)) {
+            if point == start || outline.len() > counts[&label] {
+                break;
+            }
+            outline.push(*point);
+        }
+        // Areas with holes, and those whose outline touches itself.
+        if outline.len() != counts[&label] || outline.len() < POINTS {
+            continue;
+        }
+        let mut lengths = vec![0.0f32];
+        for (index, point) in outline.iter().enumerate() {
+            let after = outline[(index + 1) % outline.len()];
+            lengths.push(lengths[index] + place(*point).distance(place(after)));
+        }
+        let around = lengths[outline.len()];
+        let round = 4.0 * std::f32::consts::PI * areas[&label] / (around * around);
+        if round.is_nan() || round < ROUND {
+            continue;
+        }
+        for step in 0..POINTS {
+            let at = around * step as f32 / POINTS as f32;
+            let index = lengths.partition_point(|length| *length < at);
+            result.push(outline[index.min(outline.len() - 1)]);
+        }
+    }
+    result
 }

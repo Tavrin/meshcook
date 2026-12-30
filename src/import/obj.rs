@@ -322,7 +322,7 @@ fn read_materials(names: &str, context: &mut Context, definitions: &mut Vec<Defi
         }
     }
     for name in files {
-        let file = context.find(name).and_then(|path| std::fs::read(path).ok());
+        let file = context.find(name).and_then(|path| context.open(&path));
         let Some(file) = file else {
             context.note(format!("the material file {name} is missing"));
             continue;
@@ -445,9 +445,20 @@ fn material(
             if normal.is_some() || texture::looks_like_normals(&bytes) {
                 result.normal_texture = Some(texture_of(context, image));
             } else {
-                context.note(format!(
-                    "{file} is a height map, which glTF does not support"
-                ));
+                let depth = texture::BUMP_DEPTH * strength(file);
+                match texture::heights_to_normals(&bytes, depth) {
+                    Ok(normals) => {
+                        let label = format!("{} normals from heights", source.name);
+                        let image = context.add_image(&label, normals)?;
+                        texture::mark_made(&mut context.asset.document[image]);
+                        result.normal_texture = Some(texture_of(context, image));
+                        context.note(format!(
+                            "the height map {} became a normal map; its strength is a guess",
+                            file_name(file)
+                        ));
+                    }
+                    Err(error) => context.note(format!("{file} was skipped: {error}")),
+                }
             }
         }
     }
@@ -504,6 +515,17 @@ fn file_name(statement: &str) -> &str {
     rest
 }
 
+/// The number after `-bm`: how much deeper or flatter a height map is.
+fn strength(statement: &str) -> f32 {
+    let options = &statement[..statement.len() - file_name(statement).len()];
+    let mut words = options.split_whitespace();
+    words.find(|word| *word == "-bm");
+    let number = words.next().and_then(|word| word.parse().ok());
+    number
+        .filter(|number: &f32| number.is_finite())
+        .unwrap_or(1.0)
+}
+
 fn picture(
     context: &mut Context,
     statement: &str,
@@ -530,7 +552,7 @@ fn picture(
     if let Some(image) = known.get(file) {
         return Ok(*image);
     }
-    let bytes = context.find(file).and_then(|path| std::fs::read(path).ok());
+    let bytes = context.find(file).and_then(|path| context.open(&path));
     let image = match bytes.map(|bytes| context.add_image(file, bytes)) {
         Some(Ok(image)) => Some(image),
         Some(Err(error)) => {
@@ -548,12 +570,14 @@ fn picture(
 
 #[cfg(test)]
 mod tests {
-    use super::file_name;
+    use super::{file_name, strength};
 
     #[test]
     fn texture_options_are_skipped() {
         assert_eq!(file_name("brick wall.png"), "brick wall.png");
         assert_eq!(file_name("-bm 0.5 bump.png"), "bump.png");
         assert_eq!(file_name("-s 2 2 -o 0.5 0 0 dir\\a.png"), "dir\\a.png");
+        assert_eq!(strength("-s 2 2 -bm 0.5 bump.png"), 0.5);
+        assert_eq!(strength("-s 2 2 bump.png"), 1.0);
     }
 }

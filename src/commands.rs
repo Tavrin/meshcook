@@ -12,17 +12,19 @@ use serde::{Deserialize, Serialize};
 use crate::collider::{self, Collider, Shape};
 use crate::error::{fail, About as _, Result};
 use crate::geometry::{Geometries, Target};
-use crate::import::{extension, load_below, need_scene, wrap, Loaded};
+use crate::import::{extension, load_below, load_blend, need_scene, wrap, Choices, Loaded};
 use crate::scene::{world_triangles, Scene};
 use crate::stats::{problems, size, Stats};
 use crate::surface::Surface;
-use crate::texture::{self, TextureFormat};
-use crate::{lod, quantize};
+use crate::texture::{self, NormalMaps, TextureFormat};
+use crate::{lod, quantize, usdz};
 
 /// Where commands may read and write.
 #[derive(Debug, Clone, Default)]
 pub struct Access {
     root: Option<PathBuf>,
+    /// Whether Blender must not be started for `.blend` files.
+    no_blender: bool,
 }
 
 impl Access {
@@ -35,22 +37,40 @@ impl Access {
     pub fn below(root: &Path) -> Result<Self> {
         Ok(Self {
             root: Some(root.canonicalize().about(root)?),
+            no_blender: true,
         })
     }
 
-    fn input(&self, path: &Path) -> Result<PathBuf> {
+    /// Lets the commands start Blender to read `.blend` files. Blender may
+    /// read files outside the folder that such a file refers to.
+    #[must_use]
+    pub fn with_blender(mut self) -> Self {
+        self.no_blender = false;
+        self
+    }
+
+    pub(crate) fn input(&self, path: &Path) -> Result<PathBuf> {
         let Some(root) = &self.root else {
             return Ok(path.to_owned());
         };
-        let full = root.join(path).canonicalize().about(path)?;
-        if full.starts_with(root) {
-            Ok(full)
-        } else {
-            Err(fail!("{} is outside {}", path.display(), root.display()))
+        let outside = || fail!("{} is outside {}", path.display(), root.display());
+        let full = root.join(path);
+        match full.canonicalize() {
+            Ok(full) if full.starts_with(root) => Ok(full),
+            Ok(_) => Err(outside()),
+            Err(error) => {
+                // Whether something exists outside must not show.
+                let mut above = full.ancestors().skip(1);
+                let above = above.find_map(|folder| folder.canonicalize().ok());
+                Err(match above.is_some_and(|folder| folder.starts_with(root)) {
+                    true => fail!("{}: {error}", path.display()),
+                    false => outside(),
+                })
+            }
         }
     }
 
-    fn output(&self, path: &Path, inputs: &[&Path]) -> Result<PathBuf> {
+    pub(crate) fn output(&self, path: &Path, inputs: &[&Path]) -> Result<PathBuf> {
         let name = path
             .file_name()
             .ok_or_else(|| fail!("{} is not a file name", path.display()))?;
@@ -62,8 +82,8 @@ impl Access {
             Some(_) => self.input(parent)?.join(name),
             None => path.to_owned(),
         };
-        if !matches!(extension(path).as_str(), "glb" | "gltf") {
-            return Err(fail!("{} must end in .glb or .gltf", path.display()));
+        if !matches!(extension(path).as_str(), "glb" | "gltf" | "usdz") {
+            return Err(fail!("{} must end in .glb, .gltf or .usdz", path.display()));
         }
         // A link could lead outside, or back to an input.
         self.stays_inside(&full)?;
@@ -93,13 +113,36 @@ impl Access {
         }
     }
 
-    fn load(&self, path: &Path, resources: Option<&Path>) -> Result<Loaded> {
-        load_below(path, resources, self.root.as_deref())
+    fn load(
+        &self,
+        path: &Path,
+        resources: Option<&Path>,
+        blender: Option<&Path>,
+        choices: Choices,
+    ) -> Result<Loaded> {
+        if extension(path) != "blend" {
+            return load_below(path, resources, self.root.as_deref(), choices);
+        }
+        if self.no_blender {
+            return Err(fail!(
+                "{}: reading .blend files starts Blender, which this server may only do when it \
+                 was started with --allow-blender",
+                path.display()
+            ));
+        }
+        load_blend(path, blender, resources, choices)
     }
 
     /// Makes sure that saving `asset` only writes files of its own: a `.gltf`
-    /// puts its data beside it. `read` are the files the input consists of.
-    fn prepare(&self, asset: &mut Asset, output: &Path, read: &[PathBuf]) -> Result<()> {
+    /// puts its data beside it. `read` are the files the input refers to.
+    pub(crate) fn prepare(&self, asset: &mut Asset, output: &Path, read: &[PathBuf]) -> Result<()> {
+        let known = output.canonicalize();
+        if known.is_ok_and(|known| read.contains(&known)) {
+            return Err(fail!(
+                "{} belongs to the input; choose another output",
+                output.display()
+            ));
+        }
         if extension(output) != "gltf" {
             return Ok(());
         }
@@ -162,13 +205,33 @@ pub struct Reading {
     #[arg(long, value_name = "DIR")]
     #[serde(default)]
     pub resource_root: Option<PathBuf>,
+    /// Which way normal maps point; `directx` turns them all.
+    #[arg(long, value_enum, value_name = "KIND", default_value_t)]
+    #[serde(default)]
+    pub normal_maps: NormalMaps,
+    /// Keep up to eight joints for each point of a skinned model instead of
+    /// four. Not every engine reads the second set.
+    #[arg(long)]
+    #[serde(default)]
+    pub more_joints: bool,
+    /// The Blender program that reads .blend files [default: the variable
+    /// MESHCOOK_BLENDER, then blender in the PATH].
+    #[arg(long, value_name = "PATH")]
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub blender: Option<PathBuf>,
 }
 
 impl Reading {
-    fn load(&self, access: &Access, path: &Path) -> Result<Loaded> {
+    pub(crate) fn load(&self, access: &Access, path: &Path) -> Result<Loaded> {
         let resources = self.resource_root.as_deref();
         let resources = resources.map(|path| access.input(path)).transpose()?;
-        let mut loaded = access.load(path, resources.as_deref())?;
+        let choices = Choices {
+            normal_maps: self.normal_maps,
+            more_joints: self.more_joints,
+        };
+        let blender = self.blender.as_deref();
+        let mut loaded = access.load(path, resources.as_deref(), blender, choices)?;
         if let Some(scale) = self.scale {
             if !(scale.is_finite() && scale > 0.0) {
                 return Err(fail!("the scale must be above 0"));
@@ -211,7 +274,7 @@ pub struct Inspected {
 
 /// The size of a model: of the file, or for `.gltf`, whose data lies in other
 /// files, of everything in one file.
-fn total_bytes(path: &Path, asset: &Asset) -> Result<u64> {
+pub(crate) fn total_bytes(path: &Path, asset: &Asset) -> Result<u64> {
     Ok(match extension(path).as_str() {
         "gltf" => asset.to_glb()?.len() as u64,
         _ => std::fs::metadata(path).about(path)?.len(),
@@ -245,7 +308,7 @@ impl fmt::Display for Inspected {
     }
 }
 
-fn notes(f: &mut fmt::Formatter<'_>, notes: &[String]) -> fmt::Result {
+pub(crate) fn notes(f: &mut fmt::Formatter<'_>, notes: &[String]) -> fmt::Result {
     /// More would push the numbers out of sight.
     const SHOWN: usize = 12;
     for note in notes.iter().take(SHOWN) {
@@ -260,9 +323,10 @@ fn notes(f: &mut fmt::Formatter<'_>, notes: &[String]) -> fmt::Result {
 /// Options of `convert`.
 #[derive(Debug, Clone, Args, Deserialize, JsonSchema)]
 pub struct Convert {
-    /// The model to read: .glb, .gltf, .fbx, .obj, .stl or .ply.
+    /// The model to read: .glb, .gltf, .fbx, .obj, .stl, .ply, .usd, .usda,
+    /// .usdc, .usdz or .blend.
     pub input: PathBuf,
-    /// The file to write: .glb, or .gltf with separate data.
+    /// The file to write: .glb, .gltf with separate data, or .usdz.
     pub output: PathBuf,
     /// How the input is read.
     #[command(flatten)]
@@ -305,7 +369,7 @@ impl Converted {
     ) -> Result<Self> {
         note_errors(&asset, &mut notes);
         access.prepare(&mut asset, &output, read)?;
-        asset.save(&output)?;
+        save(&asset, &output, &mut notes)?;
         let stats = Stats::new(&asset)?;
         Ok(Self {
             bytes: total_bytes(&output, &asset)?,
@@ -317,8 +381,24 @@ impl Converted {
     }
 }
 
+/// Writes a model in the format its name asks for, and adds what that format
+/// cannot hold to the notes.
+pub(crate) fn save(asset: &Asset, path: &Path, notes: &mut Vec<String>) -> Result<()> {
+    if extension(path) != "usdz" {
+        return Ok(asset.save(path)?);
+    }
+    let (bytes, lost) = usdz::write(asset)?;
+    std::fs::write(path, bytes).about(path)?;
+    for note in lost {
+        if !notes.contains(&note) {
+            notes.push(note);
+        }
+    }
+    Ok(())
+}
+
 /// Tells when a file is written although it breaks the glTF format.
-fn note_errors(asset: &Asset, notes: &mut Vec<String>) {
+pub(crate) fn note_errors(asset: &Asset, notes: &mut Vec<String>) {
     let (errors, problems) = problems(asset);
     if errors > 0 {
         notes.push("the file does not follow the glTF format:".into());
@@ -358,9 +438,10 @@ fn share_of(count: u64, share: f64) -> u64 {
 /// Options of `optimize`.
 #[derive(Debug, Clone, Args, Deserialize, JsonSchema)]
 pub struct Optimize {
-    /// The model to read: .glb, .gltf, .fbx, .obj, .stl or .ply.
+    /// The model to read: .glb, .gltf, .fbx, .obj, .stl, .ply, .usd, .usda,
+    /// .usdc, .usdz or .blend.
     pub input: PathBuf,
-    /// The file to write: .glb, or .gltf with separate data.
+    /// The file to write: .glb, .gltf with separate data, or .usdz.
     pub output: PathBuf,
     /// Simplify to this many triangles, counted as the scene draws them.
     #[arg(long, value_name = "N", conflicts_with = "ratio")]
@@ -506,7 +587,7 @@ pub struct ColliderReport {
 }
 
 impl Cost {
-    fn new(asset: &Asset, bytes: u64) -> Result<Self> {
+    pub(crate) fn new(asset: &Asset, bytes: u64) -> Result<Self> {
         let stats = Stats::new(asset)?;
         Ok(Self {
             bytes,
@@ -519,7 +600,7 @@ impl Cost {
     }
 }
 
-fn error_codes(asset: &Asset) -> Vec<&'static str> {
+pub(crate) fn error_codes(asset: &Asset) -> Vec<&'static str> {
     let issues = asset.validate().issues;
     let errors = issues.iter().filter(|i| i.severity == Severity::Error);
     errors.map(|issue| issue.code).collect()
@@ -563,6 +644,9 @@ impl Optimize {
                 "levels of detail inside the file belong to single objects; use --lod-files \
                  to join or instance them"
             ));
+        }
+        if extension(&self.output) == "usdz" {
+            self.fits_usdz()?;
         }
         let input = access.input(&self.input)?;
         let output = access.output(&self.output, &[&input])?;
@@ -628,6 +712,7 @@ impl Optimize {
                 ));
             }
         }
+        notes.extend(first.plate_notes());
         let mut levels = vec![first.clone()];
         let mut coverage = Vec::new();
         let mut level_reports: Vec<LevelReport> = Vec::new();
@@ -649,6 +734,8 @@ impl Optimize {
             // Height on the screen at which it has as many triangles per
             // pixel as the first one has at full height.
             coverage.push(ratio.sqrt());
+            let plates = level.plate_notes();
+            notes.extend(plates.map(|note| format!("level with {ratio} of the triangles: {note}")));
             level_reports.push(LevelReport {
                 file: None,
                 triangles: level.triangles,
@@ -719,7 +806,7 @@ impl Optimize {
             access.prepare(asset, path, &read)?;
         }
         for (path, asset) in &files {
-            asset.save(path)?;
+            save(asset, path, &mut notes)?;
         }
 
         let Some((_, asset)) = files.last() else {
@@ -736,6 +823,30 @@ impl Optimize {
             collider: collider_report,
             notes,
         })
+    }
+
+    /// Refuses options that only glTF files can hold.
+    fn fits_usdz(&self) -> Result<()> {
+        let textures = matches!(self.textures, TextureFormat::Dds | TextureFormat::Ktx2);
+        let option = [
+            (self.compress, "--compress"),
+            (self.quantize, "--quantize"),
+            (self.instance, "--instance"),
+            (self.sparse_morphs, "--sparse-morphs"),
+            (self.embed_collider, "--embed-collider"),
+            (
+                !self.lods.is_empty() && !self.lod_files,
+                "--lods without --lod-files",
+            ),
+            (textures, "this format of --textures"),
+        ];
+        match option.iter().find(|(given, _)| *given) {
+            Some((_, name)) => Err(fail!(
+                "{name} makes something only glTF files can hold; leave it out for .usdz, or \
+                 write .glb"
+            )),
+            None => Ok(()),
+        }
     }
 
     /// Brings down the number of draw calls.
@@ -859,7 +970,7 @@ impl fmt::Display for ColliderReport {
 pub struct MakeCollider {
     /// The model to read.
     pub input: PathBuf,
-    /// The file to write: .glb or .gltf.
+    /// The file to write: .glb, .gltf or .usdz.
     pub output: PathBuf,
     /// Kind of shape.
     #[arg(long, value_enum, default_value = "hull")]
@@ -869,8 +980,8 @@ pub struct MakeCollider {
     #[arg(long, value_name = "N", default_value_t = 64)]
     #[serde(default = "corners")]
     pub corners: usize,
-    /// Most hulls when each piece gets its own; the smallest pieces join
-    /// their neighbours.
+    /// Most hulls for the shapes with several; the smallest pieces or parts
+    /// join their neighbours.
     #[arg(long, value_name = "N", default_value_t = 32)]
     #[serde(default = "hulls")]
     pub hulls: usize,
@@ -909,7 +1020,7 @@ impl MakeCollider {
         let name = output.file_stem().unwrap_or_default().to_string_lossy();
         let mut shape = collider.to_asset(&name)?;
         access.prepare(&mut shape, &output, &loaded.files)?;
-        shape.save(&output)?;
+        save(&shape, &output, &mut Vec::new())?;
         Ok(ColliderReport {
             file: Some(output),
             hulls: collider.hulls.len(),
@@ -1203,7 +1314,9 @@ impl Diff {
     /// measured at tens of thousands of points in both directions.
     pub fn run(&self, access: &Access) -> Result<Difference> {
         let read = |path: &Path| -> Result<(Stats, Asset)> {
-            let mut asset = access.load(&access.input(path)?, None)?.asset;
+            let mut asset = access
+                .load(&access.input(path)?, None, None, Choices::default())?
+                .asset;
             asset.decompress()?;
             Ok((Stats::new(&asset)?, asset))
         };
@@ -1344,7 +1457,7 @@ pub struct Merge {
     /// The models to put into one file, at least two.
     #[arg(required = true, num_args = 2..)]
     pub inputs: Vec<PathBuf>,
-    /// The file to write: .glb or .gltf.
+    /// The file to write: .glb, .gltf or .usdz.
     #[arg(short, long)]
     pub output: PathBuf,
 }
@@ -1370,7 +1483,7 @@ impl Merge {
                 mut asset,
                 notes,
                 files,
-            } = access.load(path, None)?;
+            } = access.load(path, None, None, Choices::default())?;
             read.extend(files);
             need_scene(&mut asset);
             let name = path

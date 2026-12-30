@@ -14,7 +14,40 @@ pub(crate) struct Points {
     /// Joint slots and weights per point; empty without a skin.
     pub joints: Vec<[u16; 4]>,
     pub weights: Vec<[f32; 4]>,
+    /// The fifth to eighth joint; empty when no point needs them.
+    pub more_joints: Vec<[u16; 4]>,
+    pub more_weights: Vec<[f32; 4]>,
     pub morphs: Vec<Morph>,
+}
+
+impl Points {
+    /// Lets the next point follow up to eight joints. Their weights are
+    /// brought to a sum of one.
+    pub fn attach(&mut self, pulls: &[(usize, f64)]) {
+        let all: f64 = pulls.iter().map(|(_, weight)| weight).sum();
+        let mut joints = [0u16; 8];
+        let mut weights = [0f32; 8];
+        for (at, (joint, weight)) in pulls.iter().take(8).enumerate() {
+            joints[at] = *joint as u16;
+            weights[at] = (weight / all) as f32;
+        }
+        // Rounding must not move the sum away from one.
+        weights[0] = 1.0 - weights[1..].iter().sum::<f32>();
+        let half = |at: usize| std::array::from_fn(|i| joints[at + i]);
+        self.joints.push(half(0));
+        self.more_joints.push(half(4));
+        let half = |at: usize| std::array::from_fn(|i| weights[at + i]);
+        self.weights.push(half(0));
+        self.more_weights.push(half(4));
+    }
+
+    /// Leaves out the second set of joints when no point uses it.
+    pub fn drop_empty_joints(&mut self) {
+        if self.more_weights.iter().all(|weights| *weights == [0.0; 4]) {
+            self.more_joints.clear();
+            self.more_weights.clear();
+        }
+    }
 }
 
 /// Offsets per point.
@@ -129,10 +162,17 @@ pub(crate) fn add_primitive(
             asset.add_accessor(format, &bytes, vertex, false)?,
         );
     }
-    if !points.joints.is_empty() {
+    let sets = [
+        (&points.joints, &points.weights),
+        (&points.more_joints, &points.more_weights),
+    ];
+    for (set, (joints, weights)) in sets.into_iter().enumerate() {
+        if joints.is_empty() {
+            continue;
+        }
         let joints: Vec<u8> = sources
             .iter()
-            .flat_map(|c| points.joints[point(c)])
+            .flat_map(|c| joints[point(c)])
             .flat_map(u16::to_le_bytes)
             .collect();
         let format = Format {
@@ -141,12 +181,12 @@ pub(crate) fn add_primitive(
             normalized: false,
         };
         add(
-            "JOINTS_0".into(),
+            format!("JOINTS_{set}"),
             asset.add_accessor(format, &joints, vertex, false)?,
         );
-        let weights: Vec<[f32; 4]> = sources.iter().map(|c| points.weights[point(c)]).collect();
+        let weights: Vec<[f32; 4]> = sources.iter().map(|c| weights[point(c)]).collect();
         add(
-            "WEIGHTS_0".into(),
+            format!("WEIGHTS_{set}"),
             asset.add_vectors(&weights, vertex, false)?,
         );
     }

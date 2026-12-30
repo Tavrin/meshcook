@@ -123,6 +123,8 @@ fn agents_can_list_and_call_tools_inside_the_root_only() {
             "inspect",
             json!({ "input": "ball.glb", "colour": "red" }),
         ),
+        call(7, "inspect", json!({ "input": "../missing/a.glb" })),
+        call(8, "inspect", json!({ "input": "missing/a.glb" })),
     ];
     let input: String = requests
         .iter()
@@ -137,7 +139,7 @@ fn agents_can_list_and_call_tools_inside_the_root_only() {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     // One reply for each request; the notification has none.
-    assert_eq!(replies.len(), 7);
+    assert_eq!(replies.len(), 9);
     assert_eq!(replies[0]["result"]["protocolVersion"], "2025-06-18");
     let tools = replies[1]["result"]["tools"].as_array().unwrap();
     let optimize = tools
@@ -155,6 +157,9 @@ fn agents_can_list_and_call_tools_inside_the_root_only() {
         (4, "is outside"),
         (5, "is outside"),
         (6, "no argument named"),
+        // Not whether it exists there.
+        (7, "is outside"),
+        (8, "missing/a.glb:"),
     ] {
         assert_eq!(replies[reply]["result"]["isError"], true);
         let text = replies[reply]["result"]["content"][0]["text"]

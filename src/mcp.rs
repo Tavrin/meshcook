@@ -9,8 +9,11 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};
 
+use crate::bake::Bake;
 use crate::commands::{Access, Check, Convert, Diff, Inspect, MakeCollider, Merge, Optimize};
 use crate::error::{fail, Result};
+use crate::repair::Repair;
+use crate::unwrap::Unwrap;
 
 /// Protocol versions this server speaks, newest first.
 const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -69,19 +72,25 @@ macro_rules! tools {
 fn tools() -> Vec<Tool> {
     tools![
         "inspect", Inspect, false,
-            "Measure a 3D model (glTF, FBX, OBJ, STL, PLY): triangles, vertices, draw calls, size in metres, textures, skeletons, animations, open edges, and format errors.";
+            "Measure a 3D model (glTF, FBX, OBJ, STL, PLY, USD): triangles, vertices, draw calls, size in metres, textures, skeletons, animations, open edges, and format errors.";
         "check", Check, false,
             "Check models against limits (triangles, texture size, draw calls, size in metres, ...) and the glTF format. `passed` is false when any limit is broken.";
         "diff", Diff, false,
             "Compare two models: counts that differ, and the largest and mean distance between their surfaces. Use it to verify that an optimized model kept its shape.";
         "convert", Convert, true,
-            "Convert a model to glTF (.glb or .gltf) without changing its content. Read `notes`: they list what was skipped or not found.";
+            "Convert a model to glTF (.glb or .gltf) or .usdz without changing its content. Read `notes`: they list what was skipped or not found.";
         "optimize", Optimize, true,
             "Make a model game-ready: simplify to a triangle budget, add levels of detail, shrink or compress textures, make a collision shape, compress geometry. Skeletons, morph targets and animations are kept. Reports the cost before and after and how far the shape deviates.";
         "collider", MakeCollider, true,
-            "Write a collision shape for a model: a box, a convex hull, or one hull per separate piece. `gap` tells how far the shape reaches beyond the model.";
+            "Write a collision shape for a model: a box, a convex hull, one hull per separate piece, or several parts that follow a shape with holes, such as a room. `gap` tells how far the shape reaches beyond the model.";
         "merge", Merge, true,
-            "Put several models into one glTF file, each below a node named after its file.";
+            "Put several models into one glTF or .usdz file, each below a node named after its file.";
+        "repair", Repair, true,
+            "Repair the surface of a model: join open edges, drop doubled and empty triangles, turn triangles the right way round, fill small holes. Reports what was done and what is still open, and in `notes` the option that fills the rest; a clean model stays as it is.";
+        "unwrap", Unwrap, true,
+            "Give a model texture coordinates without overlaps, all meshes in one picture: for textures where there are none, else as a second set for light maps.";
+        "bake", Bake, true,
+            "Turn a dense scan or sculpt into a light model with normal, colour, roughness, emissive and occlusion textures that show the detail of the original. Give `triangles` or `ratio` to simplify it, or `onto` with a light model of the same size and place.";
     ]
 }
 

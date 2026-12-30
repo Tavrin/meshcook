@@ -7,8 +7,13 @@ No code of another project is copied into this program. It depends on:
 | `gltf-kit` | Reading, editing, writing and validating glTF | MIT OR Apache-2.0 |
 | `fbx-rs` | Reading FBX | MIT OR Apache-2.0 |
 | `meshoptimizer-rs` | Simplification and compression, a port of [meshoptimizer](https://github.com/zeux/meshoptimizer) | MIT |
-| `texture-compressor` | BC7 textures | MIT OR Apache-2.0 |
+| `openusd` | Reading USD; its tables of USD types are generated from [OpenUSD](https://github.com/PixarAnimationStudios/OpenUSD) | MIT; the tables under the Tomorrow Open Source Technology License 1.0, which is Apache-2.0 with another clause on trademarks |
+| `texture-compressor` | BC1 to BC7 textures | MIT OR Apache-2.0 |
+| `heifer` | Reading AVIF pictures | MIT OR Apache-2.0 |
+| `baryx-vhacd`, `baryx-foundation` | Cutting a shape into convex parts | MIT OR Apache-2.0 |
 | `imgio` | KTX2 textures; parts are ports of [Basis Universal](https://github.com/BinomialLLC/basis_universal) and [KTX-Software](https://github.com/KhronosGroup/KTX-Software) | Apache-2.0 AND MIT |
+| `uvunwrap` | Texture coordinates | MIT |
+| `spade` | Triangles over holes | MIT OR Apache-2.0 |
 | `image` | Reading and writing pictures | MIT OR Apache-2.0 |
 | `glam` | Vectors and matrices | MIT OR Apache-2.0 |
 | `clap` | Command line | MIT OR Apache-2.0 |

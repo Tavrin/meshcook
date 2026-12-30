@@ -361,7 +361,7 @@ impl Import<'_> {
         })
     }
 
-    /// The four strongest joints of each point. Slot numbers are the clusters
+    /// The strongest joints of each point. Slot numbers are the clusters
     /// of the first skin deformer, in order; one more slot stands for the
     /// mesh itself and holds points without any joint. Returns whether there
     /// are such points.
@@ -379,6 +379,11 @@ impl Import<'_> {
                 mesh.name()
             ));
         }
+        let most = if self.context.choices.more_joints {
+            8
+        } else {
+            4
+        };
         let mut unbound = false;
         let mut lost: f64 = 0.0;
         for point in 0..points.positions.len() {
@@ -396,7 +401,7 @@ impl Import<'_> {
                 .collect();
             influences.sort_by(|a, b| b.1.total_cmp(&a.1));
             let all: f64 = influences.iter().map(|(_, weight)| weight).sum();
-            influences.truncate(4);
+            influences.truncate(most);
             let kept: f64 = influences.iter().map(|(_, weight)| weight).sum();
             if kept <= 0.0 {
                 influences = vec![(skin.clusters.len(), 1.0)];
@@ -404,23 +409,15 @@ impl Import<'_> {
             } else {
                 lost = lost.max(1.0 - kept / all);
             }
-            let kept: f64 = influences.iter().map(|(_, weight)| weight).sum();
-            let mut joints = [0u16; 4];
-            let mut weights = [0f32; 4];
-            for (at, (slot, weight)) in influences.iter().enumerate() {
-                joints[at] = *slot as u16;
-                weights[at] = (weight / kept) as f32;
-            }
-            // Rounding must not move the sum away from one.
-            weights[0] = 1.0 - weights[1..].iter().sum::<f32>();
-            points.joints.push(joints);
-            points.weights.push(weights);
+            points.attach(&influences);
         }
+        points.drop_empty_joints();
         if lost > 0.01 {
             self.context.note(format!(
-                "{:?} has points with more than four joints; the weakest were dropped (up to {:.0} % of the weight)",
+                "{:?} has points with more than {most} joints; the weakest were dropped (up to {:.0} % of the weight{})",
                 mesh.name(),
-                lost * 100.0
+                lost * 100.0,
+                if most == 4 { "; --more-joints keeps eight" } else { "" }
             ));
         }
         unbound
@@ -893,9 +890,26 @@ impl Import<'_> {
                 if texture::looks_like_normals(&bytes) || (normal.is_some() && bump.is_none()) {
                     out.normal_texture = Some(self.texture(image, Some(texture)));
                 } else {
-                    self.context.note(format!(
-                        "the bump map of {name:?} is a height map, which glTF does not support"
-                    ));
+                    // The strength has no unit in FBX; this is the look of a
+                    // bump map at its default in the common programs.
+                    let strength = source.fbx_map("bump_factor").filter(|m| m.has_value);
+                    let strength = strength.map_or(1.0, |m| m.value[0].clamp(-10.0, 10.0));
+                    let depth = texture::BUMP_DEPTH * strength as f32;
+                    match texture::heights_to_normals(&bytes, depth) {
+                        Ok(normals) => {
+                            let label = format!("{name} normals from heights");
+                            let image = self.context.add_image(&label, normals)?;
+                            texture::mark_made(&mut self.context.asset.document[image]);
+                            out.normal_texture = Some(self.texture(image, Some(texture)));
+                            self.context.note(format!(
+                                "the bump map of {name:?} became a normal map; its strength is a \
+                                 guess"
+                            ));
+                        }
+                        Err(error) => self
+                            .context
+                            .note(format!("the bump map of {name:?} was skipped: {error}")),
+                    }
                 }
             }
         }
@@ -936,24 +950,18 @@ impl Import<'_> {
 
     /// The picture of an FBX texture: embedded, or found near the file.
     fn image(&mut self, texture: Option<usize>) -> Result<Option<Index<Image>>> {
-        let Some(mut index) = texture else {
+        let Some(index) = texture else {
             return Ok(None);
         };
         if let Some(image) = self.images.get(&index) {
             return Ok(*image);
         }
-        let asked = index;
         let source = &self.scene.textures()[index];
         if source.is_layered() {
-            if let Some(first) = source.file_textures().first() {
-                self.context.note(format!(
-                    "{:?} has several layers; the first was used",
-                    source.name()
-                ));
-                index = *first;
-            }
+            let image = self.layers(source)?;
+            self.images.insert(index, image);
+            return Ok(image);
         }
-        let source = &self.scene.textures()[index];
         let paths = [
             source.relative_filename(),
             source.filename(),
@@ -976,7 +984,7 @@ impl Import<'_> {
                     break;
                 }
             }
-            found.and_then(|path| std::fs::read(path).ok())
+            found.and_then(|path| self.context.open(&path))
         } else {
             Some(source.content().to_vec())
         };
@@ -992,8 +1000,65 @@ impl Import<'_> {
                 None
             }
         };
-        self.images.insert(asked, image);
+        self.images.insert(index, image);
         Ok(image)
+    }
+
+    /// The layers of a texture as one picture, or the lowest one when they do
+    /// not lie on the surface in the same way.
+    fn layers(&mut self, source: &fbx::Texture) -> Result<Option<Index<Image>>> {
+        let all = self.scene.textures();
+        let place = |t: &fbx::Texture| (t.uv_set().to_owned(), t.wrap());
+        let mut layers = Vec::new();
+        let mut together = true;
+        for layer in source.layers() {
+            // Layers of layers are rare, and could lead back here.
+            match all.get(layer.texture).filter(|t| !t.is_layered()) {
+                Some(texture) => {
+                    let first = source.layers()[0].texture;
+                    together &= all.get(first).map(place) == Some(place(texture));
+                    match self.image(Some(layer.texture))? {
+                        Some(image) => layers.push((image, layer)),
+                        None => together = false,
+                    }
+                }
+                None => together = false,
+            }
+        }
+        if together && layers.len() > 1 {
+            let mut pictures = Vec::with_capacity(layers.len());
+            for (image, layer) in &layers {
+                pictures.push(texture::Layer {
+                    image: self.context.asset.image_bytes(*image)?,
+                    mode: layer.blend_mode,
+                    alpha: layer.alpha as f32,
+                });
+            }
+            if let Some(flat) = texture::flatten(&pictures)? {
+                return self.context.add_image(source.name(), flat).map(Some);
+            }
+        }
+        let lowest = match layers.first() {
+            Some((image, _)) => Some(*image),
+            None => self.image(source.file_textures().first().copied())?,
+        };
+        if source.layers().len() > 1 {
+            self.context.note(format!(
+                "{:?} has several layers that cannot be put together; the lowest was used",
+                source.name()
+            ));
+        }
+        Ok(lowest)
+    }
+
+    /// The texture that says how the picture lies: the lowest layer of
+    /// layered ones.
+    fn placed(&self, texture: usize) -> usize {
+        let source = &self.scene.textures()[texture];
+        match source.file_textures().first() {
+            Some(first) if source.is_layered() => *first,
+            _ => texture,
+        }
     }
 
     /// Which set of texture coordinates an FBX texture names, by its place in
@@ -1026,6 +1091,7 @@ impl Import<'_> {
     }
 
     fn texture(&mut self, image: Index<Image>, texture: Option<usize>) -> TextureInfo {
+        let texture = texture.map(|t| self.placed(t));
         let wrap = texture.map_or([0, 0], |t| self.scene.textures()[t].wrap());
         let set = texture.map_or(0, |t| self.coordinates(t));
         let doc = &mut self.context.asset.document;
