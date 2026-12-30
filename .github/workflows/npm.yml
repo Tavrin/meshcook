@@ -1,0 +1,25 @@
+name: npm package
+
+# Started by hand after publishing: installs the package from the registry.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  try:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: |
+          printf 'v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n' > small.obj
+          npx --yes meshcook@latest convert small.obj small.glb
+          npx --yes meshcook@latest check small.glb --max-triangles 1

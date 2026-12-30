@@ -4,7 +4,7 @@
 
 const { spawnSync } = require("node:child_process");
 
-const name = `meshcook-${process.platform}-${process.arch}`;
+const name = `@tavrin/meshcook-${process.platform}-${process.arch}`;
 const file = process.platform === "win32" ? "meshcook.exe" : "meshcook";
 
 let program;

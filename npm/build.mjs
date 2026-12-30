@@ -3,6 +3,8 @@
 // PROGRAMS holds one folder per platform (linux-x64, win32-x64, ...) with the
 // program and its LICENSES.txt inside. OUTPUT gets one package for each, and
 // `meshcook`, which depends on all of them; npm installs the one that fits.
+// The programs are published under a scope, because the registry takes a row of
+// similar new names for spam.
 import { chmodSync, copyFileSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,6 +14,7 @@ if (!output || !/^\d+\.\d+\.\d+/.test(version)) {
   console.error("usage: node npm/build.mjs VERSION PROGRAMS OUTPUT");
   process.exit(2);
 }
+const scoped = (platform) => `@tavrin/meshcook-${platform}`;
 const root = fileURLToPath(new URL("..", import.meta.url));
 const about = {
   version,
@@ -30,8 +33,7 @@ const platforms = readdirSync(programs).sort();
 for (const platform of platforms) {
   const [os, cpu] = platform.split("-");
   const file = os === "win32" ? "meshcook.exe" : "meshcook";
-  const name = `meshcook-${platform}`;
-  const folder = join(output, name);
+  const folder = join(output, `meshcook-${platform}`);
   mkdirSync(folder, { recursive: true });
   copyFileSync(join(programs, platform, file), join(folder, file));
   chmodSync(join(folder, file), 0o755);
@@ -42,7 +44,7 @@ for (const platform of platforms) {
     `The ${platform} program of [meshcook](https://www.npmjs.com/package/meshcook). Install that instead.\n`,
   );
   write(folder, {
-    name,
+    name: scoped(platform),
     description: `The ${platform} program of meshcook`,
     ...about,
     os: [os],
@@ -65,7 +67,7 @@ write(main, {
   files: ["meshcook.js", "THIRD-PARTY.md", "LICENSE-MIT", "LICENSE-APACHE"],
   engines: { node: ">=18" },
   optionalDependencies: Object.fromEntries(
-    platforms.map((platform) => [`meshcook-${platform}`, version]),
+    platforms.map((platform) => [scoped(platform), version]),
   ),
 });
 console.log(`${platforms.length + 1} packages in ${output}`);
