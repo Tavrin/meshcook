@@ -135,9 +135,13 @@ back.
 
 Reading follows references, payloads, sublayers and variants, takes the units
 and the up axis into account, and brings meshes with their materials,
-skeletons, blend shapes, animations and instances. Every part that glTF cannot
-hold, or that is not read, is named in a note. A file may only refer to files
-in its own folder; `--resource-root DIR` allows a larger one.
+skeletons, blend shapes, animations and instances. Curves become tubes or
+ribbons, with at most 200,000 triangles for all of them unless `--curves` says
+another number; `--curves 0` leaves them out. Meshes that move point by point
+become morph targets, and moving copies of an instancer move. `--subdivide 2`
+rounds subdivision surfaces; without it their cage is read. Every part that
+glTF cannot hold, or that is not read, is named in a note. A file may only
+refer to files in its own folder; `--resource-root DIR` allows a larger one.
 
 `.usdz` is written for AR viewers: PNG and JPEG textures only, a plain
 `UsdPreviewSurface` for each material, and one animation. These options make
@@ -219,6 +223,7 @@ the glTF format.
 ```
 
 The server reads and writes only below `--root` and never overwrites an input.
+It stops a call after ten minutes; `--timeout SECONDS` changes that.
 
 ## What the output needs from an engine
 
@@ -264,9 +269,7 @@ collision shapes. Without it the shape goes into `name.collision.glb`, or
 
 - NURBS surfaces and constraints in FBX files are skipped, and FBX files with
   accented text in an old encoding can be refused.
-- USD subdivision surfaces come in as their cage. Curves and volumes are left
-  out.
-- `.usdz` files hold one animation and one look, which is what AR viewers show.
+- `.usdz` files are written with one animation and one look of the model.
 - 3ds Max files have to be exported first, for example as FBX.
 
 The report of every command names what it left out or had to guess.

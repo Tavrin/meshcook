@@ -7,6 +7,7 @@
 pub mod bake;
 pub mod collider;
 pub mod commands;
+mod damage;
 pub mod dds;
 mod edit;
 pub mod error;
@@ -14,6 +15,7 @@ pub mod geometry;
 pub mod hull;
 pub mod import;
 pub mod ktx;
+mod leave;
 pub mod lod;
 pub mod mcp;
 pub mod quantize;

@@ -3,6 +3,34 @@
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-12-30
+
+### Added
+
+- `mcp --timeout SECONDS`: calls that take longer are stopped, after ten minutes
+  by default. A call that breaks down no longer ends the server.
+- The MCP server answers `ping` while a call runs, and stops calls that the
+  agent cancels.
+- Every command reports damaged pictures, and `check` fails on them.
+- `--subdivide LEVELS` rounds the subdivision surfaces of USD files, with
+  creases, corners, holes and borders.
+- USD curves become tubes, or ribbons when they have normals. `--curves
+  TRIANGLES` limits them, to 200,000 triangles by default; 0 leaves them out.
+- USD meshes that move point by point become morph targets with animation.
+- Copies of a USD instancer move when their places, turns or scales do, and
+  appear and vanish with `invisibleIds`.
+
+### Changed
+
+- `.blend` files: modifiers are also applied to meshes with shape keys.
+- A `.glb` or `.usdz` file that is already there is replaced only when the new
+  one is complete.
+
+### Fixed
+
+- USD instancers use `orientationsf` where a file has both kinds of turns.
+- USD text files may hold numbers without a leading zero, such as `.5`.
+
 ## [0.2.0] - 2026-12-30
 
 ### Added

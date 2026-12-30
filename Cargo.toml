@@ -1,6 +1,6 @@
 [package]
 name = "meshcook"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.98"
 license = "MIT OR Apache-2.0"
@@ -20,6 +20,7 @@ usd = ["dep:openusd"]
 baryx-foundation = "0.6"
 baryx-vhacd = "0.6"
 clap = { version = "4", features = ["derive"] }
+crc32fast = "1.5"
 fbx-rs = "0.1.4"
 glam = "0.33"
 gltf-kit = "0.1.1"

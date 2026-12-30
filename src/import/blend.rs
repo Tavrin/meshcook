@@ -5,11 +5,11 @@ use std::ffi::OsStr;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use super::{load_below, Choices, Loaded};
 use crate::error::{fail, About as _, Result};
+use crate::leave::{Started, Temporary};
 
 /// Names the program when no option does.
 const VARIABLE: &str = "MESHCOOK_BLENDER";
@@ -18,10 +18,11 @@ const VARIABLE: &str = "MESHCOOK_BLENDER";
 const PATIENCE: Duration = Duration::from_secs(600);
 
 /// What Blender runs. Modifiers are applied, or else a mirrored model would
-/// miss its other half. Blender cannot do that and keep shape keys, and its
-/// exporter knows only one answer for the whole scene: with shape keys in it,
-/// all other objects get the mesh their modifiers make beforehand. The names
-/// of those that keep theirs are written beside the model.
+/// miss its other half. Blender's exporter cannot do that and keep shape keys,
+/// and knows only one answer for the whole scene. So with shape keys in it, all
+/// objects get the mesh their modifiers make beforehand. Those with shape keys
+/// get it once for each key; where the meshes do not match, the modifiers are
+/// left out, and the names of these objects are written beside the model.
 const SCRIPT: &str = "\
 import bpy, sys
 path = sys.argv[sys.argv.index('--') + 1]
@@ -32,28 +33,90 @@ objects += [o for group in groups for o in group.all_objects]
 objects = [o for o in dict.fromkeys(objects) if o.type == 'MESH']
 keys = any(o.data.shape_keys for o in objects)
 made, left = [], []
+
+def bake(o):
+    bpy.context.view_layer.update()
+    graph = bpy.context.evaluated_depsgraph_get()
+    return bpy.data.meshes.new_from_object(
+        o.evaluated_get(graph), preserve_all_data_layers=True, depsgraph=graph)
+
+def read(items, what, kind, size):
+    values = [kind()] * (len(items) * size)
+    items.foreach_get(what, values)
+    return values
+
+def bake_keys(o):
+    # Blender shows one key at its full strength, whatever moves its value.
+    first, places = None, []
+    own = o.data.shape_keys
+    before = o.show_only_shape_key, o.active_shape_key_index, [k.mute for k in own.key_blocks]
+    o.show_only_shape_key = True
+    try:
+        for index, key in enumerate(own.key_blocks):
+            key.mute = False
+            o.active_shape_key_index = index
+            mesh = bake(o)
+            corners = read(mesh.loops, 'vertex_index', int, 1)
+            places.append(read(mesh.vertices, 'co', float, 3))
+            if first is None:
+                first = mesh, corners
+            elif corners != first[1] or len(places[-1]) != len(places[0]):
+                raise RuntimeError('the modifiers make another mesh for each key')
+    finally:
+        o.show_only_shape_key, o.active_shape_key_index = before[:2]
+        for key, mute in zip(own.key_blocks, before[2]):
+            key.mute = mute
+    return first[0], places
+
+def put_keys(o, own, places):
+    for old, place in zip(own.key_blocks, places):
+        new = o.shape_key_add(name=old.name, from_mix=False)
+        new.data.foreach_set('co', place)
+        for what in 'slider_min', 'slider_max', 'value', 'mute':
+            setattr(new, what, getattr(old, what))
+    old = own.animation_data
+    if not old:
+        return
+    new = o.data.shape_keys.animation_data_create()
+    def copy(source, target, names):
+        for name in names:
+            if getattr(source, name, None) is not None:
+                setattr(target, name, getattr(source, name))
+    copy(old, new, ['action', 'action_slot'])
+    for track in old.nla_tracks:
+        other = new.nla_tracks.new()
+        copy(track, other, ['name', 'mute'])
+        for strip in track.strips:
+            if strip.action:
+                part = other.strips.new(strip.name, int(strip.frame_start), strip.action)
+                copy(strip, part, ['action_slot', 'action_frame_start', 'action_frame_end',
+                                   'scale', 'repeat', 'use_reverse', 'mute'])
+    for driver in old.drivers:
+        new.drivers.from_existing(src_driver=driver)
+
 for o in objects if keys else []:
     if not any(m.type != 'ARMATURE' and m.show_viewport for m in o.modifiers):
         continue
-    if o.data.shape_keys or o.library:
+    own = o.data.shape_keys
+    if o.library or own and not own.use_relative:
         left.append(o.name)
         continue
     # The joints bend the mesh later.
     joints = [m for m in o.modifiers if m.type == 'ARMATURE' and m.show_viewport]
     for m in joints:
         m.show_viewport = False
-    graph = bpy.context.evaluated_depsgraph_get()
     try:
-        mesh = bpy.data.meshes.new_from_object(
-            o.evaluated_get(graph), preserve_all_data_layers=True, depsgraph=graph)
-        made.append((o, mesh))
+        made.append((o, *(bake_keys(o) if own else (bake(o), None))))
     except RuntimeError:
         left.append(o.name)
     for m in joints:
         m.show_viewport = True
 # Modifiers may look at other objects, which change only now.
-for o, mesh in made:
+for o, mesh, places in made:
+    own = o.data.shape_keys
     o.data = mesh
+    if places:
+        put_keys(o, own, places)
 bpy.ops.export_scene.gltf(filepath=path, export_format='GLB', use_visible=True, \
 export_apply=not keys, **more)
 with open(path + '.read', 'w', encoding='utf-8', errors='surrogateescape') as file:
@@ -65,33 +128,6 @@ if left:
 
 /// Follows the output for [`SCRIPT`] when more than four joints are wanted.
 const MORE_JOINTS: &str = "more-joints";
-
-/// A folder that is removed again whatever happens.
-struct Workplace(PathBuf);
-
-impl Workplace {
-    fn new() -> Result<Self> {
-        static COUNT: AtomicU32 = AtomicU32::new(0);
-        let base = std::env::temp_dir();
-        for _ in 0..100 {
-            let count = COUNT.fetch_add(1, Ordering::Relaxed);
-            let path = base.join(format!("meshcook-{}-{count}", std::process::id()));
-            // This fails when somebody else made it.
-            match std::fs::create_dir(&path) {
-                Ok(()) => return Ok(Self(path)),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error).about(&path),
-            }
-        }
-        Err(fail!("no temporary folder could be made"))
-    }
-}
-
-impl Drop for Workplace {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 /// Finds Blender: the one asked for, then the environment, then the `PATH`.
 fn find(asked: Option<&Path>) -> Result<PathBuf> {
@@ -135,9 +171,10 @@ pub(crate) fn load_blend(
     std::fs::File::open(path).about(path)?;
     let full = std::path::absolute(path)?;
     let blender = find(blender)?;
-    let place = Workplace::new()?;
-    let output = place.0.join("model.glb");
-    let log = place.0.join("log.txt");
+    let folder = Temporary::folder()?;
+    let place = folder.path();
+    let output = place.join("model.glb");
+    let log = place.join("log.txt");
     let file = std::fs::File::create(&log).about(&log)?;
     let arguments: [&OsStr; 11] = [
         "--background".as_ref(),
@@ -154,33 +191,31 @@ pub(crate) fn load_blend(
         "--".as_ref(),
         output.as_ref(),
     ];
-    let mut child = Command::new(&blender)
-        .args(arguments)
-        .args(choices.more_joints.then_some(MORE_JOINTS))
-        .current_dir(&place.0)
-        .stdin(Stdio::null())
-        .stdout(file.try_clone()?)
-        .stderr(file)
-        .spawn()
-        .about(&blender)?;
+    let started = Started::new(|| {
+        Command::new(&blender)
+            .args(arguments)
+            .args(choices.more_joints.then_some(MORE_JOINTS))
+            .current_dir(place)
+            .stdin(Stdio::null())
+            .stdout(file.try_clone()?)
+            .stderr(file)
+            .spawn()
+            .about(&blender)
+    })?;
     let start = Instant::now();
     let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if start.elapsed() < PATIENCE => {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            stopped => {
-                let _ = child.kill();
-                let _ = child.wait();
-                stopped?;
-                return Err(fail!(
-                    "{}: Blender took longer than {} minutes",
-                    path.display(),
-                    PATIENCE.as_secs() / 60
-                ));
-            }
+        let status = started.child().try_wait()?;
+        if let Some(status) = status {
+            break status;
         }
+        if start.elapsed() > PATIENCE {
+            return Err(fail!(
+                "{}: Blender took longer than {} minutes",
+                path.display(),
+                PATIENCE.as_secs() / 60
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(50));
     };
     if !status.success() || !output.is_file() {
         return Err(fail!(
@@ -197,10 +232,10 @@ pub(crate) fn load_blend(
         fail!("{}: {text}", path.display())
     })?;
     // Linked files and pictures belong to the input.
-    let read = beginning(&place.0.join("model.glb.read"));
+    let read = beginning(&place.join("model.glb.read"));
     let read = read.lines().map(|path| Path::new(path).canonicalize());
     loaded.files = read.flatten().collect();
-    let names = beginning(&place.0.join("model.glb.kept"));
+    let names = beginning(&place.join("model.glb.kept"));
     let mut names = names.lines();
     let first: Vec<String> = names.by_ref().take(3).map(|name| short(name, 60)).collect();
     if !first.is_empty() {
@@ -209,8 +244,8 @@ pub(crate) fn load_blend(
             count => format!(" and {count} more"),
         };
         loaded.notes.push(format!(
-            "modifiers in Blender were not applied to {}{more}, which have shape keys or belong \
-             to another file",
+            "modifiers in Blender were not applied to {}{more}: they make another mesh for each \
+             shape key, or the object belongs to another file",
             first.join(", ")
         ));
     }

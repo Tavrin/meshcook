@@ -1,10 +1,14 @@
 //! USD: nodes, meshes, materials, skins, instances and their animation.
 
+mod curves;
 mod files;
 mod material;
 mod mesh;
+mod moving;
+mod round;
 mod skeleton;
 mod slant;
+mod subdivide;
 mod unfold;
 mod values;
 
@@ -21,12 +25,14 @@ use gltf_kit::{
 use openusd::ar::CacheScope;
 use openusd::pcp::CompositionDiagnostic as Problem;
 use openusd::sdf;
-use openusd::usd::{Attribute, Prim, PrimPredicate, Stage, TimeCode};
+use openusd::usd::{Attribute, AttributeQuery, Prim, PrimPredicate, Stage, TimeCode};
 use openusd::vt::Value;
 use serde_json::{json, Value as Json};
 
+use self::curves::Strands;
 use self::files::Files;
 use self::material::Look;
+use self::moving::Moves;
 use self::skeleton::Skeleton;
 use super::{named, wrap, Context};
 use crate::error::{fail, Error, Result};
@@ -70,7 +76,11 @@ fn read(path: &Path, root: Option<&Path>, context: &mut Context) -> Result<()> {
     let stage = Stage::builder().registry(registry).open(&full)?;
     drop(layers);
     // The model may consist of many files; all count.
-    let limits = super::limits(usize::try_from(files.used()).unwrap_or(usize::MAX));
+    let mut limits = super::limits(usize::try_from(files.used()).unwrap_or(usize::MAX));
+    if context.choices.subdivide.is_some_and(|levels| levels > 0) {
+        // A person asked for more than the file holds.
+        limits = gltf_kit::Limits::default();
+    }
     context.asset.limits = limits.clone();
     context.room = limits.max_decoded_bytes.saturating_mul(2);
 
@@ -95,6 +105,10 @@ fn read(path: &Path, root: Option<&Path>, context: &mut Context) -> Result<()> {
         images: HashMap::new(),
         textures: HashMap::new(),
         meshes: HashMap::new(),
+        round_triangles: 0,
+        strands: Vec::new(),
+        strand_of: HashMap::new(),
+        fineness: HashMap::new(),
         skeletons: Vec::new(),
         skinned: Vec::new(),
         skins: HashMap::new(),
@@ -106,6 +120,7 @@ fn read(path: &Path, root: Option<&Path>, context: &mut Context) -> Result<()> {
         import.meters = 0.01;
     }
     import.scene()?;
+    import.curves()?;
     import.skins()?;
     import.slants()?;
     import.animation()?;
@@ -145,6 +160,24 @@ struct Track {
     times: Vec<f64>,
     /// The values of all times one after another.
     values: Vec<f32>,
+    /// Whether each value holds until the next.
+    held: bool,
+}
+
+/// Copies of an instancer that are not shown, by their numbers.
+struct Hidden {
+    always: HashSet<i64>,
+    /// When copies appear and vanish: from each moment on they are shown, or
+    /// not. The first is the start.
+    at_times: HashMap<i64, Vec<(f64, bool)>>,
+    /// The hidden ones while nothing plays, when the file tells them.
+    resting: Option<HashSet<i64>>,
+}
+
+impl Hidden {
+    fn resting(&self, id: i64) -> Option<bool> {
+        self.resting.as_ref().map(|ids| !ids.contains(&id))
+    }
 }
 
 /// A mesh that follows joints or changes shape.
@@ -156,10 +189,20 @@ struct Skinned {
     /// Whether its points have weights.
     weighted: bool,
     shapes: Rc<Vec<String>>,
+    moves: Option<Rc<Moves>>,
 }
 
-/// A converted mesh with the names of its shapes and whether it has weights.
-type Converted = (Index<Mesh>, Rc<Vec<String>>, bool);
+/// A converted mesh.
+#[derive(Clone)]
+struct Converted {
+    mesh: Index<Mesh>,
+    /// The names of the shapes that a `SkelAnimation` moves.
+    shapes: Rc<Vec<String>>,
+    /// Whether its points have weights.
+    weighted: bool,
+    /// How it moves point by point, through shapes that follow the others.
+    moves: Option<Rc<Moves>>,
+}
 
 /// An image and how it repeats.
 type Shown = (Index<Image>, Option<Index<Sampler>>);
@@ -189,6 +232,14 @@ struct Import<'a> {
     /// Textures by their image and how it repeats.
     textures: HashMap<Shown, Index<Texture>>,
     meshes: HashMap<String, Option<Converted>>,
+    /// The triangles all rounded meshes have together.
+    round_triangles: usize,
+    /// Curves, which wait until it is known how many there are.
+    strands: Vec<Strands>,
+    /// Their places in that list by node, copies included.
+    strand_of: HashMap<Index<Node>, usize>,
+    /// How fine each of them is drawn, by the path of its prim.
+    fineness: HashMap<String, (usize, usize)>,
     skeletons: Vec<Skeleton>,
     skinned: Vec<Skinned>,
     skins: HashMap<(usize, [u64; 16]), Index<gltf_kit::Skin>>,
@@ -320,6 +371,8 @@ impl Import<'_> {
             self.count(count, prim);
         }
         self.place(index, &steps, prim)?;
+        let reset = steps.reset;
+        drop(steps);
         let mut below = Vec::new();
         match &*kind {
             "Mesh" | "Cube" | "Sphere" | "Cylinder" | "Cylinder_1" | "Cone" | "Capsule"
@@ -329,8 +382,16 @@ impl Import<'_> {
             }
             "Skeleton" => self.skeleton_nodes(prim, &here, index)?,
             "Camera" => self.camera(prim, index),
-            "BasisCurves" | "NurbsCurves" | "HermiteCurves" | "NurbsPatch" | "Points"
-            | "TetMesh" | "Volume" => {
+            "BasisCurves" | "NurbsCurves" => {
+                self.strand_of.insert(index, self.strands.len());
+                self.strands.push(Strands {
+                    node: index,
+                    prim: prim.clone(),
+                    here: here.clone(),
+                    copies: Vec::new(),
+                });
+            }
+            "HermiteCurves" | "NurbsPatch" | "Points" | "TetMesh" | "Volume" => {
                 self.count(format!("{kind} prims were left out"), prim);
             }
             kind if kind.ends_with("Light") || kind.starts_with("DomeLight") => {
@@ -359,7 +420,7 @@ impl Import<'_> {
             return Ok(None);
         }
         doc[index].children.extend(below);
-        Ok(Some((index, steps.reset)))
+        Ok(Some((index, reset)))
     }
 
     /// What holds at the prim and below it.
@@ -416,32 +477,27 @@ impl Import<'_> {
 
     /// Copies of the prototypes at the points of an instancer.
     fn instancer(&mut self, prim: &Prim, depth: usize) -> Result<Vec<Index<Node>>> {
-        let which = self.list(&prim.attribute("protoIndices"), values::integers)?;
+        let late = self.late(prim)?;
+        let moment = late.unwrap_or(TimeCode::EARLIEST);
+        let at = |name: &str| values::at(&prim.attribute(name), moment);
+        let which = self.paid(at("protoIndices"), values::integers)?;
         let which = which.unwrap_or_default();
-        let places = self.list(&prim.attribute("positions"), values::vectors3)?;
+        let places = self.paid(at("positions"), values::vectors3)?;
         let places = places.unwrap_or_default();
-        let mut turns = Vec::new();
-        for name in ["orientationsf", "orientations"] {
-            let own = self.list(&prim.attribute(name), values::quaternions)?;
-            turns = own.filter(|own| own.len() >= turns.len()).unwrap_or(turns);
+        // The finer ones win when a file has both.
+        let mut turned = "orientationsf";
+        let turns = self.paid(at(turned), values::quaternions)?;
+        let mut turns = turns.unwrap_or_default();
+        if turns.is_empty() {
+            turned = "orientations";
+            let own = self.paid(at(turned), values::quaternions)?;
+            turns = own.unwrap_or_default();
         }
-        let sizes = self.list(&prim.attribute("scales"), values::vectors3)?;
+        let sizes = self.paid(at("scales"), values::vectors3)?;
         let sizes = sizes.unwrap_or_default();
-        let ids = self.list(&prim.attribute("ids"), values::longs)?;
+        let ids = self.paid(at("ids"), values::longs)?;
         let ids = ids.unwrap_or_default();
-        // Some are hidden for a time, others for good.
-        let hidden = self.list(&prim.attribute("invisibleIds"), values::longs)?;
-        let inactive = prim.metadata::<Value>("inactiveIds").ok().flatten();
-        let inactive = self.paid(inactive, values::longs)?;
-        let hidden: HashSet<i64> = [hidden, inactive].into_iter().flatten().flatten().collect();
-        for name in ["positions", "orientations", "scales", "protoIndices"] {
-            let times = prim.attribute(name).time_sample_times();
-            if times.is_ok_and(|times| times.len() > 1) {
-                let what = "instancers move their copies, which stay at the first moment";
-                self.count(what, prim);
-                break;
-            }
-        }
+        let hidden = self.hidden(prim)?;
         if places.len() < which.len() {
             self.count("instancers have too few positions for their copies", prim);
         }
@@ -465,10 +521,11 @@ impl Import<'_> {
         }
         let mut used = vec![false; templates.len()];
         let mut nodes = Vec::new();
+        let mut copies = Vec::new();
         let mut lost = 0;
         for (copy, prototype) in which.iter().enumerate() {
             let id = ids.get(copy).copied().unwrap_or(copy as i64);
-            if hidden.contains(&id) {
+            if hidden.always.contains(&id) {
                 continue;
             }
             let slot = usize::try_from(*prototype).unwrap_or(usize::MAX);
@@ -481,10 +538,15 @@ impl Import<'_> {
                 false => *template,
                 true => self.copy(*template)?,
             };
+            let node = match hidden.at_times.get(&id) {
+                Some(changes) => self.flicker(node, changes, hidden.resting(id))?,
+                None => node,
+            };
             let turn = turns.get(copy).map(|q| q.map(f64::from));
             let turn = turn.map(|q| DQuat::from_array(q).normalize());
             let turn = turn.filter(|q| q.is_finite() && *q != DQuat::IDENTITY);
             let size = sizes.get(copy).map(|s| s.map(f64::from));
+            copies.push(copy);
             nodes.push(self.context.asset.document.push(Node {
                 name: Some(format!("copy {copy}")),
                 children: vec![node],
@@ -500,7 +562,220 @@ impl Import<'_> {
                 prim.path().as_str()
             ));
         }
+        if late.is_some() {
+            let what = "instancers have no copies at first; the first ones they get were used, \
+                        and stay where they appear";
+            self.count(what, prim);
+        } else {
+            self.copies_move(prim, turned, &which, &copies, &nodes)?;
+        }
         Ok(nodes)
+    }
+
+    /// When an instancer gets its first copies, if it starts without any.
+    fn late(&mut self, prim: &Prim) -> Result<Option<TimeCode>> {
+        let lists = ["protoIndices", "positions"].map(|name| prim.attribute(name));
+        let times = lists
+            .iter()
+            .filter_map(|list| list.time_sample_times().ok());
+        let mut times: Vec<f64> = times.flatten().filter(|time| time.is_finite()).collect();
+        times.sort_by(f64::total_cmp);
+        times.dedup();
+        let [which, places] = lists.map(|list| list.query());
+        let room = self.context.room;
+        for (slot, time) in times.into_iter().enumerate() {
+            let time = TimeCode::new(time);
+            let which = self.paid(values::over(&which, time), values::integers)?;
+            let places = self.paid(values::over(&places, time), values::vectors3)?;
+            self.context.room = room;
+            if which.is_some_and(|list| !list.is_empty())
+                && places.is_some_and(|list| !list.is_empty())
+            {
+                return Ok((slot > 0).then_some(time));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Reads which copies of an instancer are hidden.
+    fn hidden(&mut self, prim: &Prim) -> Result<Hidden> {
+        let inactive = prim.metadata::<Value>("inactiveIds").ok().flatten();
+        let inactive = self.paid(inactive, values::longs)?;
+        let mut hidden = Hidden {
+            always: inactive.into_iter().flatten().collect(),
+            at_times: HashMap::new(),
+            resting: None,
+        };
+        let attribute = prim.attribute("invisibleIds");
+        let times = self.clip(attribute.time_sample_times().unwrap_or_default());
+        if times.len() < 2 {
+            let own = self.list(&attribute, values::longs)?;
+            hidden.always.extend(own.into_iter().flatten());
+            return Ok(hidden);
+        }
+        let start = times[0];
+        let query = attribute.query();
+        let mut last: Option<HashSet<i64>> = None;
+        for time in times {
+            let room = self.context.room;
+            let ids = self.paid(values::over(&query, TimeCode::new(time)), values::longs)?;
+            // Only what changes is kept.
+            self.context.room = room;
+            let ids: HashSet<i64> = ids.into_iter().flatten().collect();
+            for id in last.iter().flat_map(|last| last.symmetric_difference(&ids)) {
+                self.context.spend(64)?;
+                let shown = !ids.contains(id);
+                let changes = hidden.at_times.entry(*id);
+                let changes = changes.or_insert_with(|| vec![(start, !shown)]);
+                changes.push((time, shown));
+            }
+            last = Some(ids);
+        }
+        // What never changed was hidden all the time.
+        let last = last.into_iter().flatten();
+        let still = last.filter(|id| !hidden.at_times.contains_key(id));
+        hidden.always.extend(still);
+        let resting = self.paid(values::resting(&attribute), values::longs)?;
+        hidden.resting = resting.map(|ids| ids.into_iter().collect());
+        Ok(hidden)
+    }
+
+    /// Puts a node above another that shows and hides it by its size, which
+    /// leaves the motion of the copy itself alone.
+    fn flicker(
+        &mut self,
+        node: Index<Node>,
+        changes: &[(f64, bool)],
+        resting: Option<bool>,
+    ) -> Result<Index<Node>> {
+        let bytes = changes.len().saturating_mul(20);
+        self.context.spend(size_of::<Node>() + 64 + bytes)?;
+        let size = |shown: bool| [f32::from(u8::from(shown)); 3];
+        let above = self.context.asset.document.push(Node {
+            children: vec![node],
+            ..Node::default()
+        });
+        let first = changes.first().is_none_or(|(_, shown)| *shown);
+        self.rest(above, "scale", &size(resting.unwrap_or(first)));
+        self.tracks.push(Track {
+            node: above,
+            path: "scale",
+            times: changes.iter().map(|(time, _)| *time).collect(),
+            values: changes.iter().flat_map(|(_, shown)| size(*shown)).collect(),
+            held: true,
+        });
+        Ok(above)
+    }
+
+    /// Lets the copies of an instancer move: `copies` are their numbers.
+    fn copies_move(
+        &mut self,
+        prim: &Prim,
+        turned: &'static str,
+        which: &[i32],
+        copies: &[usize],
+        nodes: &[Index<Node>],
+    ) -> Result<()> {
+        let mut moving = Vec::new();
+        for (name, path) in [
+            ("positions", "translation"),
+            (turned, "rotation"),
+            ("scales", "scale"),
+        ] {
+            let times = prim.attribute(name).time_sample_times();
+            let times = times.unwrap_or_default();
+            if times.len() > 1 {
+                moving.push((name, path, self.clip(times)));
+            }
+        }
+        if copies.is_empty() {
+            return Ok(());
+        }
+        // Copies that come and go cannot be told from one another.
+        let mut stay = true;
+        for name in ["protoIndices", "ids"] {
+            let attribute = prim.attribute(name);
+            let times = attribute.time_sample_times().unwrap_or_default();
+            if times.len() < 2 {
+                continue;
+            }
+            let first = values::first(&attribute).and_then(values::longs);
+            let query = attribute.query();
+            for time in times {
+                let next = values::over(&query, TimeCode::new(time));
+                let next = self.paid(next, values::longs)?;
+                stay &= next == first;
+                if !stay {
+                    break;
+                }
+            }
+        }
+        let bytes = moving.iter().map(|(_, _, times)| {
+            let each = times.len().saturating_mul(48).saturating_add(512);
+            (copies.len().saturating_mul(each))
+                .saturating_add(times.len().saturating_mul(which.len()).saturating_mul(16))
+        });
+        let bytes = bytes.fold(0, usize::saturating_add);
+        if stay && bytes > self.context.room / 4 {
+            let what = "instancers move more copies than fit; they stay at the first moment";
+            self.count(what, prim);
+            return Ok(());
+        }
+        let mut tracks = Vec::new();
+        for (name, path, times) in moving {
+            if !stay {
+                break;
+            }
+            self.context
+                .spend(bytes / 3 + times.len().saturating_mul(24))?;
+            let attribute = prim.attribute(name);
+            let read = |value: Option<Value>| -> Option<Vec<f32>> {
+                match path {
+                    "rotation" => values::quaternions(value?).map(Vec::into_flattened),
+                    _ => values::vectors3(value?).map(Vec::into_flattened),
+                }
+            };
+            let width = if path == "rotation" { 4 } else { 3 };
+            let mut lists = vec![Vec::new(); copies.len()];
+            let mut size = None;
+            let query = attribute.query();
+            for time in &times {
+                let all = read(values::over(&query, TimeCode::new(*time))).unwrap_or_default();
+                stay &= *size.get_or_insert(all.len()) == all.len();
+                for (copy, list) in copies.iter().zip(&mut lists) {
+                    let Some(own) = all.get(copy * width..(copy + 1) * width) else {
+                        stay = false;
+                        break;
+                    };
+                    list.extend(own);
+                    if path == "rotation" {
+                        straighten(list);
+                    }
+                }
+                if !stay {
+                    break;
+                }
+            }
+            let resting = read(values::resting(&attribute)).filter(|all| Some(all.len()) == size);
+            tracks.push((path, width, times, lists, resting));
+        }
+        if !stay {
+            let what = "instancers change which copies they have; these stay at the first moment";
+            self.count(what, prim);
+            return Ok(());
+        }
+        for (path, width, times, lists, resting) in tracks {
+            for ((copy, node), list) in copies.iter().zip(nodes).zip(lists) {
+                let resting = resting.as_ref();
+                let own = resting.and_then(|all| all.get(copy * width..(copy + 1) * width));
+                let mut own = own.map(<[f32]>::to_vec);
+                if let Some(own) = own.as_mut().filter(|_| path == "rotation") {
+                    straighten(own);
+                }
+                self.track(*node, path, &times, list, own.as_deref());
+            }
+        }
+        Ok(())
     }
 
     /// A copy of a node and all below it that draws the same meshes.
@@ -514,6 +789,10 @@ impl Import<'_> {
         let children = std::mem::take(&mut copy.children);
         copy.skin = None;
         let copy = doc.push(copy);
+        if let Some(slot) = self.strand_of.get(&node).copied() {
+            self.strands[slot].copies.push(copy);
+            self.strand_of.insert(copy, slot);
+        }
         for child in children {
             let child = self.copy(child)?;
             self.context.asset.document[copy].children.push(child);
@@ -613,6 +892,7 @@ impl Import<'_> {
             path,
             times,
             values,
+            held: false,
         });
     }
 
@@ -689,6 +969,7 @@ impl Import<'_> {
             animation.samplers.push(AnimationSampler {
                 input,
                 output,
+                interpolation: track.held.then(|| "STEP".to_owned()),
                 ..AnimationSampler::default()
             });
             animation.channels.push(Channel {
@@ -858,6 +1139,25 @@ fn narrow(values: &[f64]) -> Vec<f32> {
     values.iter().map(|v| *v as f32).collect()
 }
 
+/// Gives the last turn of a list the length one, and the sign with which it is
+/// close to the one before.
+fn straighten(list: &mut [f32]) {
+    let Some((before, last)) = list.split_last_chunk_mut::<4>() else {
+        return;
+    };
+    let turn = glam::Quat::from_array(*last);
+    let length = turn.length();
+    let mut turn = match length > 0.0 && length.is_finite() {
+        true => turn / length,
+        false => glam::Quat::IDENTITY,
+    };
+    let before = before.last_chunk::<4>();
+    if before.is_some_and(|before| glam::Quat::from_array(*before).dot(turn) < 0.0) {
+        turn = -turn;
+    }
+    *last = turn.to_array();
+}
+
 /// Gives a node the place a matrix describes. One with a slant stays a
 /// matrix until [`Import::slants`].
 fn set_place(node: &mut Node, matrix: &DMat4) {
@@ -923,7 +1223,7 @@ fn parts(matrix: &DMat4) -> ([f64; 3], [f64; 4], [f64; 3], bool) {
 
 /// The operations that place a prim, outermost first.
 struct Steps {
-    list: Vec<(String, Attribute, bool)>,
+    list: Vec<(String, Rc<AttributeQuery>, bool)>,
     /// Whether the place of the parent does not count.
     reset: bool,
     unknown: Option<&'static str>,
@@ -936,6 +1236,7 @@ impl Steps {
             reset: false,
             unknown: None,
         };
+        let mut known: HashMap<String, Rc<AttributeQuery>> = HashMap::new();
         for name in order {
             if name == "!resetXformStack!" {
                 steps.list.clear();
@@ -949,8 +1250,11 @@ impl Steps {
                 steps.unknown = Some("parts have a transform of an unknown kind");
                 continue;
             };
-            let attribute = prim.attribute(plain);
-            steps.list.push((kind.to_owned(), attribute, inverted));
+            // A query keeps what it read, so there is one for each name.
+            let query = known.entry(plain.to_owned());
+            let query = query.or_insert_with(|| Rc::new(prim.attribute(plain).query()));
+            let query = Rc::clone(query);
+            steps.list.push((kind.to_owned(), query, inverted));
         }
         steps
     }
@@ -961,7 +1265,8 @@ impl Steps {
     fn times(&self, spend: &mut impl FnMut(usize) -> Result<()>) -> Result<Vec<f64>> {
         let mut times = Vec::new();
         let mut seen = HashSet::new();
-        for (_, attribute, _) in &self.list {
+        for (_, query, _) in &self.list {
+            let attribute = query.attribute();
             if !seen.insert(attribute.name()) {
                 continue;
             }
@@ -990,7 +1295,7 @@ impl Steps {
         let angles = |time: f64| -> Vec<f64> {
             turns
                 .clone()
-                .filter_map(|(_, attribute, _)| values::at(attribute, TimeCode::new(time)))
+                .filter_map(|(_, query, _)| values::over(query, TimeCode::new(time)))
                 .filter_map(|value| values::numbers(&value))
                 .flatten()
                 .collect()
@@ -1014,23 +1319,24 @@ impl Steps {
     }
 
     fn matrix(&self, time: TimeCode) -> DMat4 {
-        self.product(|attribute| values::at(attribute, time))
+        self.product(|query| values::over(query, time))
     }
 
     /// The place while nothing plays, when the file tells it.
     fn resting(&self) -> Option<DMat4> {
-        let told = |(_, attribute, _): &(String, Attribute, bool)| {
+        let told = |(_, query, _): &(String, Rc<AttributeQuery>, bool)| {
+            let attribute = query.attribute();
             values::resting(attribute).is_some() || values::first(attribute).is_none()
         };
         let all = self.list.iter().all(told);
-        all.then(|| self.product(values::resting))
+        all.then(|| self.product(|query| values::resting(query.attribute())))
             .filter(DMat4::is_finite)
     }
 
-    fn product(&self, read: impl Fn(&Attribute) -> Option<openusd::vt::Value>) -> DMat4 {
+    fn product(&self, read: impl Fn(&AttributeQuery) -> Option<openusd::vt::Value>) -> DMat4 {
         let mut all = DMat4::IDENTITY;
-        for (kind, attribute, inverted) in &self.list {
-            let Some(value) = read(attribute) else {
+        for (kind, query, inverted) in &self.list {
+            let Some(value) = read(query) else {
                 continue;
             };
             let step = step(kind, &value).unwrap_or(DMat4::IDENTITY);

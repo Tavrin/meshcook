@@ -4,11 +4,13 @@ use std::fmt::Display;
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use meshcook::bake::Bake;
 use meshcook::commands::{Access, Check, Convert, Diff, Inspect, MakeCollider, Merge, Optimize};
 use meshcook::error::Result;
+use meshcook::mcp::Helper;
 use meshcook::repair::Repair;
 use meshcook::unwrap::Unwrap;
 use serde::Serialize;
@@ -64,6 +66,13 @@ enum Command {
         /// files outside the folder that such a file refers to.
         #[arg(long)]
         allow_blender: bool,
+        /// Stop a call that takes longer than this.
+        #[arg(long, value_name = "SECONDS", default_value_t = 600)]
+        #[arg(value_parser = clap::value_parser!(u64).range(1..))]
+        timeout: u64,
+        /// Run the one call that the server hands over.
+        #[arg(long, hide = true)]
+        call: bool,
     },
 }
 
@@ -117,12 +126,30 @@ fn run(cli: Cli) -> Result<bool> {
         Command::Mcp {
             root,
             allow_blender,
+            timeout,
+            call,
         } => {
+            let patience = Duration::from_secs(timeout);
             let mut access = Access::below(&root)?;
             if allow_blender {
                 access = access.with_blender();
             }
-            meshcook::mcp::serve(&access, std::io::stdin().lock(), std::io::stdout().lock())?;
+            if call {
+                let mut line = String::new();
+                std::io::stdin().read_line(&mut line)?;
+                meshcook::mcp::end_with_server();
+                meshcook::mcp::call(&access, line.as_bytes(), std::io::stdout())?;
+                return Ok(true);
+            }
+            let mut arguments = vec!["mcp".into(), "--call".into(), "--root".into(), root.into()];
+            arguments.extend(["--timeout".into(), timeout.to_string().into()]);
+            arguments.extend(allow_blender.then(|| "--allow-blender".into()));
+            let helper = Helper {
+                program: std::env::current_exe()?,
+                arguments,
+                patience,
+            };
+            meshcook::mcp::serve_apart(&helper, std::io::stdin().lock(), std::io::stdout())?;
         }
     }
     Ok(true)

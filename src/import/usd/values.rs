@@ -1,6 +1,6 @@
 //! USD values as plain numbers, whatever precision the file chose.
 
-use openusd::usd::{Attribute, Prim, TimeCode};
+use openusd::usd::{Attribute, AttributeQuery, Prim, TimeCode};
 use openusd::vt::Value;
 
 /// The value at the first moment, or the one for all times.
@@ -13,12 +13,19 @@ pub(super) fn resting(attribute: &Attribute) -> Option<Value> {
     attribute.get::<Value>().ok().flatten().and_then(present)
 }
 
+/// The value at one moment. Who needs many asks a query, see [`over`].
 pub(super) fn at(attribute: &Attribute, time: TimeCode) -> Option<Value> {
     attribute
         .get_at::<Value>(time)
         .ok()
         .flatten()
         .and_then(present)
+}
+
+/// The value at one of many moments. Binary files unpack all samples of an
+/// attribute each time it is asked; the query does so once.
+pub(super) fn over(query: &AttributeQuery, time: TimeCode) -> Option<Value> {
+    query.get_at::<Value>(time).ok().flatten().and_then(present)
 }
 
 fn present(value: Value) -> Option<Value> {
@@ -123,6 +130,15 @@ pub(super) fn floats(value: Value) -> Option<Vec<f32>> {
 }
 
 /// A list of whole numbers; -1 for what does not fit.
+/// All numbers of a list, also those in pairs.
+pub(super) fn doubles(value: Value) -> Option<Vec<f64>> {
+    Some(match value {
+        Value::DoubleVec(v) => v.to_vec(),
+        Value::Vec2dVec(v) => v.iter().flat_map(|v| [v.x, v.y]).collect(),
+        other => floats(other)?.into_iter().map(f64::from).collect(),
+    })
+}
+
 pub(super) fn integers(value: Value) -> Option<Vec<i32>> {
     fn all<T: TryInto<i32>>(values: Vec<T>) -> Vec<i32> {
         let small = |v: T| v.try_into().unwrap_or(-1);

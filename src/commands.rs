@@ -10,14 +10,15 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::collider::{self, Collider, Shape};
+use crate::damage::{damaged, unreadable};
 use crate::error::{fail, About as _, Result};
 use crate::geometry::{Geometries, Target};
-use crate::import::{extension, load_below, load_blend, need_scene, wrap, Choices, Loaded};
+use crate::import::{extension, load_below, load_blend, need_scene, wrap, Choices, Loaded, CURVES};
 use crate::scene::{world_triangles, Scene};
 use crate::stats::{problems, size, Stats};
 use crate::surface::Surface;
 use crate::texture::{self, NormalMaps, TextureFormat};
-use crate::{lod, quantize, usdz};
+use crate::{leave, lod, quantize, usdz};
 
 /// Where commands may read and write.
 #[derive(Debug, Clone, Default)]
@@ -120,6 +121,17 @@ impl Access {
         blender: Option<&Path>,
         choices: Choices,
     ) -> Result<Loaded> {
+        if let Some(levels) = choices.subdivide {
+            if levels > 4 {
+                return Err(fail!("--subdivide goes from 0 to 4"));
+            }
+            if !is_usd(path) {
+                return Err(fail!(
+                    "{}: --subdivide is for USD files; other formats have no subdivision surfaces",
+                    path.display()
+                ));
+            }
+        }
         if extension(path) != "blend" {
             return load_below(path, resources, self.root.as_deref(), choices);
         }
@@ -190,6 +202,29 @@ impl Access {
     }
 }
 
+fn is_usd(path: &Path) -> bool {
+    matches!(&*extension(path), "usd" | "usda" | "usdc" | "usdz")
+}
+
+/// The choices for one of several models, of which only USD files are rounded.
+fn rounding(path: &Path, subdivide: Option<u8>) -> Choices {
+    Choices {
+        subdivide: subdivide.filter(|_| is_usd(path)),
+        ..Choices::default()
+    }
+}
+
+/// Refuses to round when none of several models is a USD file.
+fn rounds_any<'a>(
+    subdivide: Option<u8>,
+    paths: impl IntoIterator<Item = &'a PathBuf>,
+) -> Result<()> {
+    if subdivide.is_some() && !paths.into_iter().any(|path| is_usd(path)) {
+        return Err(fail!("--subdivide is for USD files, and none is given"));
+    }
+    Ok(())
+}
+
 /// How the input is read.
 #[derive(Debug, Clone, Default, Args, Deserialize, JsonSchema)]
 pub struct Reading {
@@ -214,6 +249,18 @@ pub struct Reading {
     #[arg(long)]
     #[serde(default)]
     pub more_joints: bool,
+    /// Round USD subdivision surfaces this many times, 0 to 4. Each level
+    /// gives four times as many triangles.
+    #[arg(long, value_name = "LEVELS", value_parser = clap::value_parser!(u8).range(..=4))]
+    #[serde(default)]
+    #[schemars(range(max = 4))]
+    pub subdivide: Option<u8>,
+    /// The most triangles all curves of a USD file get together, such as hair
+    /// and ropes, at most 2000000; 0 leaves curves out [default: 200000].
+    #[arg(long, value_name = "TRIANGLES", value_parser = clap::value_parser!(u32).range(..=2_000_000))]
+    #[serde(default)]
+    #[schemars(range(max = 2_000_000))]
+    pub curves: Option<u32>,
     /// The Blender program that reads .blend files [default: the variable
     /// MESHCOOK_BLENDER, then blender in the PATH].
     #[arg(long, value_name = "PATH")]
@@ -229,9 +276,23 @@ impl Reading {
         let choices = Choices {
             normal_maps: self.normal_maps,
             more_joints: self.more_joints,
+            subdivide: self.subdivide,
+            curves: self.curves,
         };
+        if let Some(curves) = self.curves {
+            if curves > 2_000_000 {
+                return Err(fail!("--curves goes from 0 to 2000000"));
+            }
+            if curves != CURVES && !is_usd(path) {
+                return Err(fail!(
+                    "{}: --curves is for USD files; other formats have no curves",
+                    path.display()
+                ));
+            }
+        }
         let blender = self.blender.as_deref();
         let mut loaded = access.load(path, resources.as_deref(), blender, choices)?;
+        loaded.notes.extend(damaged(&loaded.asset));
         if let Some(scale) = self.scale {
             if !(scale.is_finite() && scale > 0.0) {
                 return Err(fail!("the scale must be above 0"));
@@ -384,11 +445,13 @@ impl Converted {
 /// Writes a model in the format its name asks for, and adds what that format
 /// cannot hold to the notes.
 pub(crate) fn save(asset: &Asset, path: &Path, notes: &mut Vec<String>) -> Result<()> {
-    if extension(path) != "usdz" {
-        return Ok(asset.save(path)?);
-    }
-    let (bytes, lost) = usdz::write(asset)?;
-    std::fs::write(path, bytes).about(path)?;
+    let (bytes, lost) = match extension(path).as_str() {
+        // This has files beside it, and takes care of those that are there.
+        "gltf" => return Ok(asset.save(path)?),
+        "usdz" => usdz::write(asset)?,
+        _ => (asset.to_glb()?, Vec::new()),
+    };
+    leave::write(path, &bytes)?;
     for note in lost {
         if !notes.contains(&note) {
             notes.push(note);
@@ -1206,6 +1269,7 @@ impl Check {
                 .or(Budget::read(&access.input(path)?)?)?,
             None => self.limits.clone(),
         };
+        rounds_any(self.reading.subdivide, &self.inputs)?;
         // Nothing is larger or smaller than "nan".
         let sizes = [budget.max_megabytes, budget.max_size, budget.min_size];
         if sizes.into_iter().flatten().any(f64::is_nan) {
@@ -1213,7 +1277,11 @@ impl Check {
         }
         let check = |path: &Path| -> Result<(Vec<String>, Vec<String>)> {
             let full = access.input(path)?;
-            let loaded = self.reading.load(access, &full)?;
+            let mut reading = self.reading.clone();
+            if !is_usd(path) {
+                (reading.subdivide, reading.curves) = (None, None);
+            }
+            let loaded = reading.load(access, &full)?;
             let bytes = total_bytes(&full, &loaded.asset)?;
             let mut failures = budget.failures(&Stats::new(&loaded.asset)?, bytes);
             let mut notes = loaded.notes;
@@ -1221,6 +1289,8 @@ impl Check {
             // Files with missing textures would show wrong in a game.
             let missing = notes.extract_if(.., |note| note.contains("is missing"));
             failures.extend(missing.collect::<Vec<_>>());
+            failures.extend(unreadable(&loaded.asset));
+            notes.retain(|note| !failures.contains(note));
             let (broken, others): (Vec<_>, Vec<_>) = problems
                 .into_iter()
                 .partition(|text| errors > 0 && text.starts_with("error"));
@@ -1280,6 +1350,12 @@ pub struct Diff {
     #[arg(long, value_name = "SHARE")]
     #[serde(default)]
     pub max_distance: Option<f64>,
+    /// Round USD subdivision surfaces this many times, 0 to 4. Each level
+    /// gives four times as many triangles.
+    #[arg(long, value_name = "LEVELS", value_parser = clap::value_parser!(u8).range(..=4))]
+    #[serde(default)]
+    #[schemars(range(max = 4))]
+    pub subdivide: Option<u8>,
 }
 
 /// Report of `diff`.
@@ -1313,9 +1389,11 @@ impl Diff {
     /// Compares two models: counts, and the distance between their surfaces
     /// measured at tens of thousands of points in both directions.
     pub fn run(&self, access: &Access) -> Result<Difference> {
+        rounds_any(self.subdivide, [&self.a, &self.b])?;
         let read = |path: &Path| -> Result<(Stats, Asset)> {
+            let choices = rounding(path, self.subdivide);
             let mut asset = access
-                .load(&access.input(path)?, None, None, Choices::default())?
+                .load(&access.input(path)?, None, None, choices)?
                 .asset;
             asset.decompress()?;
             Ok((Stats::new(&asset)?, asset))
@@ -1460,6 +1538,12 @@ pub struct Merge {
     /// The file to write: .glb, .gltf or .usdz.
     #[arg(short, long)]
     pub output: PathBuf,
+    /// Round USD subdivision surfaces this many times, 0 to 4. Each level
+    /// gives four times as many triangles.
+    #[arg(long, value_name = "LEVELS", value_parser = clap::value_parser!(u8).range(..=4))]
+    #[serde(default)]
+    #[schemars(range(max = 4))]
+    pub subdivide: Option<u8>,
 }
 
 impl Merge {
@@ -1474,6 +1558,7 @@ impl Merge {
             .iter()
             .map(|path| access.input(path))
             .collect::<Result<Vec<_>>>()?;
+        rounds_any(self.subdivide, &inputs)?;
         let borrowed: Vec<&Path> = inputs.iter().map(PathBuf::as_path).collect();
         let output = access.output(&self.output, &borrowed)?;
         let mut merged: Option<Asset> = None;
@@ -1483,7 +1568,7 @@ impl Merge {
                 mut asset,
                 notes,
                 files,
-            } = access.load(path, None, None, Choices::default())?;
+            } = access.load(path, None, None, rounding(path, self.subdivide))?;
             read.extend(files);
             need_scene(&mut asset);
             let name = path

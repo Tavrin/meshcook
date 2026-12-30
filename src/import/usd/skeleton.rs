@@ -9,6 +9,7 @@ use openusd::usd::{Prim, TimeCode};
 use openusd::vt::Value;
 
 use super::super::soup::{Morph, Points};
+use super::moving::Moves;
 use super::{parts, set_place, values, Import, Inherited, DEPTH};
 use crate::error::Result;
 
@@ -40,6 +41,27 @@ struct Poses {
     poses: Vec<Vec<f32>>,
     /// The numbers while nothing plays, when the file has them.
     rest: Vec<f32>,
+}
+
+/// How much there is of each shape over time.
+struct Weights {
+    times: Vec<f64>,
+    /// The numbers of all shapes, for one time after another.
+    list: Vec<f32>,
+    rest: Option<Vec<f32>>,
+}
+
+/// The `width` numbers at a moment, on the line between those that are known.
+fn between(times: &[f64], list: &[f32], width: usize, time: f64) -> Vec<f32> {
+    let after = times.partition_point(|own| *own <= time);
+    let row = |at: usize| list.get(at * width..(at + 1) * width).unwrap_or_default();
+    let (a, b) = (after.saturating_sub(1), after.min(times.len() - 1));
+    let part = match times[b] - times[a] {
+        gap if gap > 0.0 => ((time - times[a]) / gap).clamp(0.0, 1.0) as f32,
+        _ => 0.0,
+    };
+    let pairs = row(a).iter().zip(row(b));
+    pairs.map(|(a, b)| a + (b - a) * part).collect()
 }
 
 impl Import<'_> {
@@ -243,9 +265,10 @@ impl Import<'_> {
                 4 => values::quaternions(value).map(Vec::into_flattened),
                 _ => values::vectors3(value).map(Vec::into_flattened),
             };
+            let query = attribute.query();
             let mut poses = Vec::with_capacity(moments.len());
             for moment in moments {
-                let pose = self.paid(values::at(&attribute, moment), plain)?;
+                let pose = self.paid(values::over(&query, moment), plain)?;
                 poses.push(pose.unwrap_or_default());
             }
             let rest = self.paid(values::resting(&attribute), plain)?;
@@ -291,9 +314,16 @@ impl Import<'_> {
                     self.context.asset.document[skinned.node].skin = Some(skin);
                 }
             }
-            if let (Some(motion), false) = (motion, skinned.shapes.is_empty()) {
-                self.shape_weights(&skinned.shapes, skinned.node, &motion)?;
-            }
+            let own = match motion.filter(|_| !skinned.shapes.is_empty()) {
+                Some(motion) => self.shape_weights(&skinned.shapes, &motion)?,
+                None => None,
+            };
+            self.weigh(
+                skinned.node,
+                skinned.shapes.len(),
+                own,
+                skinned.moves.as_deref(),
+            )?;
         }
         Ok(())
     }
@@ -330,14 +360,51 @@ impl Import<'_> {
         Ok(skin)
     }
 
-    fn shape_weights(
+    /// Moves the shapes of a mesh: `own` are the ones an animation names,
+    /// `moves` those it passes through by itself, which come after them.
+    fn weigh(
         &mut self,
-        shapes: &[String],
         node: Index<Node>,
-        motion: &sdf::Path,
+        shapes: usize,
+        own: Option<Weights>,
+        moves: Option<&Moves>,
     ) -> Result<()> {
-        let Ok(prim) = self.stage.prim(motion.clone()) else {
+        let Some(moves) = moves else {
+            if let Some(own) = own {
+                self.track(node, "weights", &own.times, own.list, own.rest.as_deref());
+            }
             return Ok(());
+        };
+        let own = own.unwrap_or_else(|| Weights {
+            times: vec![0.0],
+            list: vec![0.0; shapes],
+            rest: None,
+        });
+        let mut times = moves.times.clone();
+        if own.times.len() > 1 {
+            times.extend(&own.times);
+            times.sort_by(f64::total_cmp);
+            times.dedup();
+        }
+        let width = shapes + moves.names.len();
+        self.context
+            .spend(times.len().saturating_mul(width).saturating_mul(4))?;
+        let mut list = Vec::with_capacity(times.len() * width);
+        for time in &times {
+            list.extend(between(&own.times, &own.list, shapes, *time));
+            let count = moves.names.len();
+            list.extend(between(&moves.times, &moves.weights, count, *time));
+        }
+        let first = own.list.get(..shapes).unwrap_or_default().to_vec();
+        let mut rest = own.rest.unwrap_or(first);
+        rest.resize(width, 0.0);
+        self.track(node, "weights", &times, list, Some(&rest));
+        Ok(())
+    }
+
+    fn shape_weights(&mut self, shapes: &[String], motion: &sdf::Path) -> Result<Option<Weights>> {
+        let Ok(prim) = self.stage.prim(motion.clone()) else {
+            return Ok(None);
         };
         let names = self.list(&prim.attribute("blendShapes"), values::words)?;
         let names = names.unwrap_or_default();
@@ -350,7 +417,7 @@ impl Import<'_> {
             .map(|shape| known.get(shape.as_str()).copied())
             .collect();
         if slots.iter().all(Option::is_none) {
-            return Ok(());
+            return Ok(None);
         }
         let attribute = prim.attribute("blendShapeWeights");
         let mut times = self.clip(attribute.time_sample_times().unwrap_or_default());
@@ -367,18 +434,16 @@ impl Import<'_> {
             let all = slots.iter().map(|slot| weight(slot).unwrap_or(0.0));
             all.collect()
         };
+        let query = attribute.query();
         let mut list = Vec::new();
         for moment in moments {
             let size = names.len().max(shapes.len());
             self.context.spend(size.saturating_mul(4))?;
-            list.extend(own(
-                self.paid(values::at(&attribute, moment), values::floats)?
-            ));
+            list.extend(own(self.paid(values::over(&query, moment), values::floats)?));
         }
         let resting = self.paid(values::resting(&attribute), values::floats)?;
-        let resting = resting.map(|rest| own(Some(rest)));
-        self.track(node, "weights", &times, list, resting.as_deref());
-        Ok(())
+        let rest = resting.map(|rest| own(Some(rest)));
+        Ok(Some(Weights { times, list, rest }))
     }
 
     /// Reads which joints move which points. False when none do.

@@ -4,11 +4,12 @@ use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
 use gltf_kit::{Index, Mesh, Node};
-use openusd::usd::{Attribute, Prim, TimeCode};
+use openusd::usd::{Attribute, Prim};
 use openusd::vt::Value;
 use serde_json::json;
 
 use super::super::soup::{add_primitive, triangulate, unit, Corners, Points};
+use super::round::Round;
 use super::{children, kind, label, source, values, Converted, Import, Inherited, Skinned};
 use crate::error::{fail, Result};
 
@@ -17,23 +18,25 @@ const COORDINATES: usize = 8;
 
 /// What the values of a [`Layer`] belong to.
 #[derive(Clone, Copy, PartialEq)]
-enum On {
+pub(super) enum On {
     Mesh,
     Face,
     Point,
+    /// A point, with even steps from one to the next.
+    Varying,
     Corner,
 }
 
 /// Values spread over the surface.
-struct Layer<T> {
-    values: Vec<T>,
-    indices: Option<Vec<i32>>,
-    on: On,
+pub(super) struct Layer<T> {
+    pub values: Vec<T>,
+    pub indices: Option<Vec<i32>>,
+    pub on: On,
 }
 
 impl<T: Copy> Layer<T> {
     /// One value everywhere.
-    fn all(value: T) -> Self {
+    pub fn all(value: T) -> Self {
         Self {
             values: vec![value],
             indices: None,
@@ -41,11 +44,11 @@ impl<T: Copy> Layer<T> {
         }
     }
 
-    fn get(&self, face: usize, point: u32, corner: usize) -> Option<T> {
+    pub fn get(&self, face: usize, point: u32, corner: usize) -> Option<T> {
         let at = match self.on {
             On::Mesh => 0,
             On::Face => face,
-            On::Point => point as usize,
+            On::Point | On::Varying => point as usize,
             On::Corner => corner,
         };
         let at = match &self.indices {
@@ -54,27 +57,69 @@ impl<T: Copy> Layer<T> {
         };
         self.values.get(at).copied()
     }
+
+    /// Other values in the same places.
+    pub fn with(&self, values: &[T]) -> Self {
+        Self {
+            values: values.to_vec(),
+            indices: self.indices.clone(),
+            on: self.on,
+        }
+    }
+}
+
+impl Layer<f32> {
+    pub fn wide(self) -> Layer<[f32; 1]> {
+        Layer {
+            values: self.values.into_iter().map(|v| [v]).collect(),
+            indices: self.indices,
+            on: self.on,
+        }
+    }
+}
+
+impl Layer<[f32; 1]> {
+    pub fn narrow(self) -> Layer<f32> {
+        Layer {
+            values: self.values.into_flattened(),
+            indices: self.indices,
+            on: self.on,
+        }
+    }
 }
 
 /// The surface of a mesh before it is cut into triangles.
 #[derive(Default)]
-struct Surface {
-    points: Vec<[f32; 3]>,
+pub(super) struct Surface {
+    pub points: Vec<[f32; 3]>,
     /// Corners of each face, and the points at all of them.
-    counts: Vec<i32>,
-    corners: Vec<i32>,
-    normals: Option<Layer<[f32; 3]>>,
-    coordinates: Vec<(String, Layer<[f32; 2]>)>,
-    colors: Option<Layer<[f32; 4]>>,
-    opacity: Option<Layer<f32>>,
+    pub counts: Vec<i32>,
+    pub corners: Vec<i32>,
+    pub normals: Option<Layer<[f32; 3]>>,
+    pub coordinates: Vec<(String, Layer<[f32; 2]>)>,
+    pub colors: Option<Layer<[f32; 4]>>,
+    pub opacity: Option<Layer<f32>>,
     /// Whether it bends where nothing says how.
-    smooth: bool,
+    pub smooth: bool,
     /// Whether the corners run clockwise.
-    mirrored: bool,
-    holes: BTreeSet<i32>,
+    pub mirrored: bool,
+    pub holes: BTreeSet<i32>,
+    /// How it is rounded.
+    pub round: Option<Round>,
 }
 
 impl Surface {
+    /// The first corner of each face.
+    fn starts(&self) -> Vec<usize> {
+        let mut next = 0usize;
+        let starts = self.counts.iter().map(|count| {
+            let start = next;
+            next = next.saturating_add(usize::try_from(*count).unwrap_or(0));
+            start
+        });
+        starts.collect()
+    }
+
     /// Whether its own colours differ from place to place.
     fn varied(&self) -> bool {
         let colors = self.colors.as_ref().is_some_and(|l| l.on != On::Mesh);
@@ -85,7 +130,9 @@ impl Surface {
 impl Import<'_> {
     /// Gives a node the shape of a prim.
     pub(super) fn drawn(&mut self, prim: &Prim, here: &Inherited, node: Index<Node>) -> Result<()> {
+        let curves = matches!(&*kind(prim), "BasisCurves" | "NurbsCurves");
         let both = values::truth(prim, "doubleSided").unwrap_or(false);
+        let both = both || (curves && self.is_ribbon(prim));
         let look = match &here.material {
             Some(path) => self.material(path, both)?,
             None => None,
@@ -124,11 +171,17 @@ impl Import<'_> {
                 new
             }
         };
-        let Some((mesh, shapes, weighted)) = converted else {
+        let Some(converted) = converted else {
             return Ok(());
         };
+        let Converted {
+            mesh,
+            shapes,
+            weighted,
+            moves,
+        } = converted;
         self.context.asset.document[node].mesh = Some(mesh);
-        if weighted || !shapes.is_empty() {
+        if weighted || !shapes.is_empty() || moves.is_some() {
             self.skinned.push(Skinned {
                 node,
                 prim: prim.clone(),
@@ -136,6 +189,7 @@ impl Import<'_> {
                 motion: here.motion.clone(),
                 weighted,
                 shapes,
+                moves,
             });
         }
         Ok(())
@@ -149,8 +203,11 @@ impl Import<'_> {
         subsets: Vec<(Option<usize>, Vec<i32>)>,
         skeleton: Option<usize>,
     ) -> Result<Option<Converted>> {
-        let mut surface = match &*kind(prim) {
+        let kind = kind(prim);
+        let solid = kind == "Mesh";
+        let mut surface = match &*kind {
             "Mesh" => self.surface(prim, look, &subsets)?,
+            "BasisCurves" | "NurbsCurves" => self.strands(prim, look)?,
             kind => {
                 let mut surface = shape(prim, kind);
                 let (color, opacity) = display(prim);
@@ -160,7 +217,11 @@ impl Import<'_> {
             }
         };
         if surface.counts.is_empty() || surface.corners.is_empty() {
-            self.count("meshes without faces were left out", prim);
+            let what = match &*kind {
+                "BasisCurves" | "NurbsCurves" => "curves with nothing to draw were left out",
+                _ => "meshes without faces were left out",
+            };
+            self.count(what, prim);
             return Ok(None);
         }
         // Colours show where no material says otherwise.
@@ -171,30 +232,32 @@ impl Import<'_> {
         self.context
             .spend(surface.counts.len().saturating_mul(3 * size_of::<usize>()))?;
 
-        let mut starts = Vec::with_capacity(surface.counts.len());
-        let mut next = 0usize;
-        for count in &surface.counts {
-            starts.push(next);
-            next = next.saturating_add(usize::try_from(*count).unwrap_or(0));
-        }
         let name = prim.path().as_str().to_owned();
-        if next > corners {
+        let sizes = surface.counts.iter();
+        let sizes = sizes.map(|count| usize::try_from(*count).unwrap_or(0));
+        if sizes.fold(0, usize::saturating_add) > corners {
             return Err(fail!("the faces of {name} have more corners than it lists"));
         }
-        let smooth = match surface.normals.is_none() && surface.smooth {
-            true => bend(&surface, &starts),
-            false => Vec::new(),
-        };
-
         let mut points = Points {
             positions: std::mem::take(&mut surface.points),
             ..Points::default()
         };
-        let weighted = match skeleton {
+        let weighted = match skeleton.filter(|_| solid) {
             Some(skeleton) => self.weights(prim, skeleton, &mut points)?,
             None => false,
         };
-        let shapes = self.shapes(prim, &mut points)?;
+        let mut shapes = match solid {
+            true => self.shapes(prim, &mut points)?,
+            false => Vec::new(),
+        };
+        let round = surface.round.take();
+        let growth = round
+            .as_ref()
+            .map_or(1, |round| round.faces() / points.positions.len().max(1) + 1);
+        let moves = match solid {
+            true => self.moves(prim, &mut points, growth)?,
+            false => None,
+        };
 
         // Which part each face belongs to; the last one is all the others.
         let rest = subsets.len();
@@ -207,6 +270,18 @@ impl Import<'_> {
                 }
             }
         }
+        let own = shapes.len();
+        shapes.extend(moves.iter().flat_map(|moves| moves.names.clone()));
+        let smooth = if let Some(round) = round {
+            self.round(prim, round, &mut surface, &mut points, &mut part_of)?
+        } else if let Some(moves) = &moves {
+            self.move_normals(prim, &mut surface, &mut points, moves)?
+        } else if surface.normals.is_none() && surface.smooth {
+            bend(&surface, &points.positions)
+        } else {
+            Vec::new()
+        };
+        let starts = surface.starts();
         let mut faces: Vec<Vec<usize>> = vec![Vec::new(); rest + 1];
         for (face, part) in part_of.iter().enumerate() {
             if !surface.holes.contains(&(face as i32)) {
@@ -336,7 +411,13 @@ impl Import<'_> {
             mesh.extras = Some(json!({ "targetNames": shapes }));
         }
         let mesh = self.context.asset.document.push(mesh);
-        Ok(Some((mesh, Rc::new(shapes), weighted)))
+        shapes.truncate(own);
+        Ok(Some(Converted {
+            mesh,
+            shapes: Rc::new(shapes),
+            weighted,
+            moves: moves.map(Rc::new),
+        }))
     }
 
     /// Reads a `Mesh` prim.
@@ -351,15 +432,9 @@ impl Import<'_> {
         let corners = integers("faceVertexIndices")?.unwrap_or_default();
         let holes = integers("holeIndices")?.unwrap_or_default();
         let points = prim.attribute("points");
-        if points
-            .time_sample_times()
-            .is_ok_and(|times| times.len() > 1)
-        {
-            let what = "meshes move point by point; their first shape was used";
-            self.count(what, prim);
-        }
         let scheme = values::word(prim, "subdivisionScheme");
-        let smooth = scheme.is_none_or(|scheme| scheme != "none");
+        let scheme = scheme.unwrap_or_else(|| "catmullClark".to_owned());
+        let smooth = scheme != "none";
         let mut surface = Surface {
             points: self.list(&points, values::vectors3)?.unwrap_or_default(),
             counts,
@@ -375,8 +450,7 @@ impl Import<'_> {
             surface.corners.clear();
         }
         if smooth {
-            let what = "meshes are subdivision surfaces; the cage was read, not the round shape";
-            self.count(what, prim);
+            surface.round = self.rounding(prim, &scheme, &surface)?;
         }
 
         let all = prim.authored_attributes_in_namespace("primvars")?;
@@ -391,24 +465,27 @@ impl Import<'_> {
         if let Some(attribute) = find("primvars:displayOpacity") {
             surface.opacity = self.layer(prim, attribute, &surface, On::Mesh, values::floats)?;
         }
-        let mut sets: Vec<&Attribute> = all
-            .iter()
-            .filter(|attribute| {
-                let kind = attribute.type_name().ok().flatten();
-                let kind = kind.map(|kind| kind.to_string()).unwrap_or_default();
-                let kinds = ["texCoord", "float2[]", "half2[]", "double2[]"];
-                kinds.iter().any(|start| kind.starts_with(start)) && kind.ends_with("[]")
-            })
-            .collect();
-        // `st` is what most files call the first set.
-        sets.sort_by_key(|set| (set.name() != "primvars:st", set.name().to_owned()));
-        for set in sets {
-            if let Some(layer) = self.layer(prim, set, &surface, On::Mesh, values::vectors2)? {
+        for set in self.sets(prim)? {
+            if let Some(layer) = self.layer(prim, &set, &surface, On::Mesh, values::vectors2)? {
                 let name = set.name().trim_start_matches("primvars:").to_owned();
                 surface.coordinates.push((name, layer));
             }
         }
         Ok(surface)
+    }
+
+    /// The attributes with texture coordinates.
+    pub(super) fn sets(&self, prim: &Prim) -> Result<Vec<Attribute>> {
+        let mut sets = prim.authored_attributes_in_namespace("primvars")?;
+        sets.retain(|attribute| {
+            let kind = attribute.type_name().ok().flatten();
+            let kind = kind.map(|kind| kind.to_string()).unwrap_or_default();
+            let kinds = ["texCoord", "float2[]", "half2[]", "double2[]"];
+            kinds.iter().any(|start| kind.starts_with(start)) && kind.ends_with("[]")
+        });
+        // `st` is what most files call the first set.
+        sets.sort_by_key(|set| (set.name() != "primvars:st", set.name().to_owned()));
+        Ok(sets)
     }
 
     /// The colours that count: the ones the materials read, or the ones shown
@@ -460,7 +537,8 @@ impl Import<'_> {
         let on = match word.as_ref().map(|word| word.as_str()) {
             Some("constant") => On::Mesh,
             Some("uniform") => On::Face,
-            Some("vertex" | "varying") => On::Point,
+            Some("vertex") => On::Point,
+            Some("varying") => On::Varying,
             Some("faceVarying") => On::Corner,
             _ => usual,
         };
@@ -469,7 +547,7 @@ impl Import<'_> {
         let needed = match on {
             On::Mesh => 1,
             On::Face => surface.counts.len(),
-            On::Point => surface.points.len(),
+            On::Point | On::Varying => surface.points.len(),
             On::Corner => surface.corners.len(),
         };
         let own = indices.as_ref().map_or(list.len(), Vec::len);
@@ -508,20 +586,22 @@ impl Import<'_> {
     }
 }
 
-/// Normals at the points, each the mean of the faces around it.
-fn bend(surface: &Surface, starts: &[usize]) -> Vec<[f32; 3]> {
-    let mut sums = vec![[0.0f32; 3]; surface.points.len()];
+/// Normals at the points, each the mean of the faces around it, when the
+/// points stand at `places`.
+pub(super) fn bend(surface: &Surface, places: &[[f32; 3]]) -> Vec<[f32; 3]> {
+    let mut sums = vec![[0.0f32; 3]; places.len()];
+    let starts = surface.starts();
     for (face, (count, start)) in surface.counts.iter().zip(starts).enumerate() {
         if i32::try_from(face).is_ok_and(|face| surface.holes.contains(&face)) {
             continue;
         }
         let count = usize::try_from(*count).unwrap_or(0);
-        let Some(corners) = surface.corners.get(*start..*start + count) else {
+        let Some(corners) = surface.corners.get(start..start + count) else {
             continue;
         };
         let at = |corner: i32| -> [f32; 3] {
             let point = usize::try_from(corner).ok();
-            let point = point.and_then(|point| surface.points.get(point));
+            let point = point.and_then(|point| places.get(point));
             point.copied().unwrap_or_default()
         };
         let mut normal = [0.0f32; 3];
@@ -698,7 +778,7 @@ fn boxed(half: f64) -> Surface {
 
 /// Reads the display colour of a simple shape.
 fn display(prim: &Prim) -> (Option<[f32; 4]>, Option<f32>) {
-    let first = |name: &str| values::at(&prim.attribute(name), TimeCode::EARLIEST);
+    let first = |name: &str| values::of(prim, name);
     let color = first("primvars:displayColor").and_then(values::colors);
     let opacity = first("primvars:displayOpacity").and_then(values::floats);
     (

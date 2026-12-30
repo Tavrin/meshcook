@@ -44,12 +44,19 @@ pub fn load(path: &Path, resources: Option<&Path>) -> Result<Loaded> {
     load_below(path, resources, None, Choices::default())
 }
 
+/// The most triangles all curves get together where nobody says otherwise.
+pub(crate) const CURVES: u32 = 200_000;
+
 /// What a person may decide about the reading of other formats.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Choices {
     pub normal_maps: NormalMaps,
     /// Keep eight joints for a point instead of four.
     pub more_joints: bool,
+    /// How many times to round subdivision surfaces.
+    pub subdivide: Option<u8>,
+    /// The most triangles all curves get together, when a person says it.
+    pub curves: Option<u32>,
 }
 
 /// What `stored` bytes may grow to. Formats repeat and leave out data, so a

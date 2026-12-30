@@ -9,7 +9,8 @@ everyday use. Whatever a command leaves out or has to guess, its report says.
   area of their own in the texture, such as a lamp's lens, keep their form;
   other patterns can shift a little when few triangles are left.
 - `--lods` keeps the vertices of the first level, so further levels save
-  drawing time, not memory.
+  drawing time, not memory. With `--lod-files` each level is a file of its own
+  with only the vertices it needs.
 
 ## Textures
 
@@ -20,7 +21,10 @@ everyday use. Whatever a command leaves out or has to guess, its report says.
 - Height maps have no fixed depth in FBX and OBJ, so the strength of the normal
   maps made from them is a guess.
 - HDR pictures in DDS files lose what is brighter than white.
-- Pictures that need no change are copied without looking for damage in them.
+- Every command tells when a PNG, JPEG or WebP picture ends too early, and when
+  the checksums of a PNG do not match. The picture stays in the output as it
+  was. `check` decodes all pictures and fails when one cannot be read or a JPEG
+  or WebP picture is not complete.
 
 ## `bake`
 
@@ -109,17 +113,47 @@ triangles too small to show at this size; a larger `--size` helps.
 
 ## USD
 
-- USD, reading: subdivision surfaces come in as their cage. Curves and
-  volumes are left out, and so are hidden parts and those for guide or proxy
-  display. Of materials, `UsdPreviewSurface` is read in full, others only where
-  their plain values are obvious. Meshes that move point by point keep their
-  first shape. Copies made by an instancer do not move. Where a file has a pose
-  of its own beside an animation, the still model shows that pose. A slant is
+- USD, reading: volumes are left out, and so are hidden parts and those for
+  guide or proxy display. Of materials, `UsdPreviewSurface` is read in full,
+  others only where their plain values are obvious. Where a file has a pose of
+  its own beside an animation, the still model shows that pose. A slant is
   worked into the points of meshes that do not bend, and left out on moving
   parts and joints. A texture that shows black outside its picture shows the
   edge of the picture instead. Colour and opacity from pictures with different
-  texture coordinates cannot always be joined. Files whose references and
-  layers unfold to more than a million parts are refused.
+  texture coordinates cannot always be joined. Files whose references and layers
+  unfold to more than a million parts are refused.
+- USD, subdivision: `--subdivide LEVELS` (0 to 4) rounds Catmull-Clark, Loop
+  and bilinear surfaces, with their creases, corners, holes and borders. Each
+  level gives four times as many triangles; more than 20 million are refused.
+  Texture coordinates, colours, joint weights, blend shapes and parts with
+  materials of their own follow. The points are those of the last level, not
+  of the limit surface. Texture coordinates with the modes `cornersPlus1` and
+  `cornersPlus2` can differ a little from OpenSubdiv beside rare seams, and
+  so can coordinates of which two separate fans of faces around one point
+  share a value. Meshes with joints are rounded first and bent afterwards,
+  while USD bends the cage and rounds that, so strong bends look different.
+  Where rounding gives a point more than four joints, the weakest are dropped,
+  which the report says; `--more-joints` keeps eight. The option is refused
+  for other formats.
+- USD, moving points: samples become morph targets that blend in a straight
+  line. Samples the others give to within 0.05 % of the size of the mesh are
+  left out. A mesh gets at most 64 shapes; when that is not enough, the
+  report says how far off the points are. A mesh whose faces or number of
+  points change keeps its first shape.
+- USD, moving copies: positions, turns and scales of instancer copies become
+  animation. Copies in `invisibleIds` appear and vanish by their size. Where
+  the number of copies changes, they stay at the first moment, or at the
+  first that has any, which the report says. Where the copied part itself
+  moves, only one copy of it does.
+- USD, curves: `BasisCurves` and `NurbsCurves` become tubes, or flat ribbons
+  when they have normals. The more curves there are, the fewer sides and steps
+  each gets, down to three sides without ends. All together get at most 200,000
+  triangles; `--curves TRIANGLES` sets another limit, up to two million, and 0
+  leaves curves out. When even the fewest do not fit, all are left out. Every
+  copy counts, also where copies share a mesh. Curves without widths are guides
+  or rigs in most files, and are left out. The report names what was left out
+  or made coarser. Curves that move keep their first shape, and curves do not
+  follow joints. `HermiteCurves` are left out.
 - USD, writing: only the first animation, only the first look of a model with
   material variants, no lights or cameras. Transmission, sheen, anisotropy and
   similar effects, and textures of a clear coat, are left out. Vertex colours
@@ -130,10 +164,19 @@ triangles too small to show at this size; a larger `--size` helps.
 
 ## Blender files
 
-- Blender files: modifiers are not applied to meshes with shape keys, except
-  that an armature becomes a skeleton. The report names these meshes.
+- Modifiers are applied, to meshes with shape keys as well: each key gets the
+  shape that Blender shows for it. Some modifiers, such as Decimate, can make
+  another mesh for each key. These meshes keep their shape keys and stay without
+  modifiers, and the report names them.
+- Modifiers are applied as they stand at the frame the file was saved with. One
+  that moves, such as a hook, stands still in the output.
+- An armature becomes a skeleton.
 
 ## MCP server
 
-- The MCP server does not end a call that takes very long. A damaged or huge
-  file can keep it busy until the agent's program is stopped.
+- Each call runs in a program of its own. One that takes longer than
+  `--timeout SECONDS`, 600 by default, is stopped, and so is one that the agent
+  cancels. The server goes on with the next.
+- An output file is replaced only when the new one is complete. A call that is
+  stopped leaves the old one. Only a `.gltf`, which has files beside it, can be
+  left with parts of both.

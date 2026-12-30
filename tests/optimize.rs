@@ -59,6 +59,7 @@ fn a_budget_is_met_without_cracks() {
         a: "in.glb".into(),
         b: "out.glb".into(),
         max_distance: Some(0.01),
+        subdivide: None,
     };
     let diff = diff.run(&Access::below(&folder).unwrap()).unwrap();
     assert!(diff.passed, "{diff}");
@@ -320,6 +321,7 @@ fn joined_and_instanced_models_look_the_same() {
             a: "in.glb".into(),
             b: "out.glb".into(),
             max_distance: Some(1e-5),
+            subdivide: None,
         };
         let diff = diff.run(&Access::below(&folder).unwrap()).unwrap();
         assert!(diff.passed, "{options}: {diff}");

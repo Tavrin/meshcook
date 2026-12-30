@@ -84,50 +84,73 @@ fn a_missing_blender_is_explained() {
     assert!(!passed && text.contains("no program nowhere"), "{text}");
 }
 
-/// A `bpy` with a head that has shape keys, a mirrored chair, a cap with both
-/// and a body on an armature. It tells what the export would hold.
+/// A `bpy` with a head that has shape keys, a mirrored chair, a cap and a hat
+/// with both, and a body on an armature. The hat gets another mesh for each
+/// shape key. It tells what the export would hold.
 const BPY: &str = r#"
 import sys, types
 class Thing:
     def __init__(self, **own): self.__dict__.update(own)
+class Many(list):
+    def foreach_get(self, what, values): values[:] = [self.first] * len(values)
+    def foreach_set(self, what, values): self.first = values[0]
 def modifier(kind): return Thing(type=kind, show_viewport=True)
+def key(name): return Thing(name=name, mute=name == 'smile', value=0.25, slider_min=0, slider_max=1)
+def keys(): return Thing(use_relative=True, animation_data=None, key_blocks=[key('Basis'), key('smile')])
 def thing(name, keys, *kinds):
     own = Thing(name=name, type='MESH', library=None, instance_collection=None,
+                show_only_shape_key=False, active_shape_key_index=0,
                 data=Thing(made=name, shape_keys=keys), modifiers=[modifier(k) for k in kinds])
     own.evaluated_get = lambda graph: own
+    def add(name, from_mix):
+        own.data.shape_keys = own.data.shape_keys or Thing(key_blocks=[])
+        own.data.shape_keys.key_blocks.append(Thing(name=name, data=Many()))
+        return own.data.shape_keys.key_blocks[-1]
+    own.shape_key_add = add
     return own
 def bake(own, preserve_all_data_layers, depsgraph):
     kinds = [m.type for m in own.modifiers if m.show_viewport]
-    return Thing(made=own.name + ' with ' + ' '.join(kinds), shape_keys=None)
+    vertices, loops = Many([0] * 3), Many([0] * 3)
+    index = own.active_shape_key_index if own.show_only_shape_key else 0
+    muted = own.data.shape_keys and own.data.shape_keys.key_blocks[index].mute
+    vertices.first, loops.first = 0 if muted else index * 7.0, index if own.name == 'hat' else 0
+    return Thing(made=own.name + ' with ' + ' '.join(kinds), shape_keys=None,
+                 vertices=vertices, loops=loops)
+def told(o):
+    keys = o.data.shape_keys.key_blocks if o.data.shape_keys else []
+    return ' '.join([o.data.made] + [f'{k.name}={k.data.first} {k.mute}' for k in keys if hasattr(k, 'data')])
 def export(filepath, export_apply, **more):
     folder = sys.argv[0].rsplit('/', 1)[0]
     with open(folder + '/export.txt', 'w') as file:
-        print(export_apply, *[o.data.made for o in objects], sep='\n', file=file)
+        print(export_apply, *[told(o) for o in objects], sep='\n', file=file)
     with open(folder + '/ball.glb', 'rb') as ball, open(filepath, 'wb') as out:
         out.write(ball.read())
 objects = [thing('head', KEYS), thing('chair', None, 'MIRROR'),
-           thing('cap', KEYS, 'SUBSURF'), thing('body', None, 'MIRROR', 'ARMATURE')]
+           thing('cap', KEYS, 'SUBSURF', 'ARMATURE'), thing('hat', KEYS, 'DECIMATE'),
+           thing('body', None, 'MIRROR', 'ARMATURE')]
 sys.modules['bpy'] = Thing(
-    context=Thing(scene=Thing(objects=objects), evaluated_depsgraph_get=lambda: None),
+    context=Thing(scene=Thing(objects=objects), evaluated_depsgraph_get=lambda: None,
+                  view_layer=Thing(update=lambda: None)),
     data=Thing(meshes=Thing(new_from_object=bake)),
     utils=Thing(blend_paths=lambda absolute, packed: [sys.argv[0].rsplit('/', 1)[0] + '/part.glb']),
     ops=Thing(export_scene=Thing(gltf=export)))
 "#;
 
 #[test]
-fn shape_keys_keep_only_their_own_modifiers() {
+fn modifiers_are_applied_beside_shape_keys() {
     if Command::new("/usr/bin/python3").arg("-V").output().is_err() {
         eprintln!("skipped: this needs Python");
         return;
     }
     for (keys, expected) in [
         (
-            "True",
-            "False\nhead\nchair with MIRROR\ncap\nbody with MIRROR\n",
+            "keys()",
+            "False\nhead\nchair with MIRROR\n\
+             cap with SUBSURF Basis=0.0 False smile=7.0 True\nhat\nbody with MIRROR\n",
         ),
-        ("None", "True\nhead\nchair\ncap\nbody\n"),
+        ("None", "True\nhead\nchair\ncap\nhat\nbody\n"),
     ] {
-        let folder = folder(&format!("blend-keys-{keys}"));
+        let folder = folder(&format!("blend-keys-{}", keys.len()));
         std::fs::write(folder.join("model.blend"), "BLENDER").unwrap();
         ball(16, 12).save(folder.join("ball.glb")).unwrap();
         let run = "
@@ -144,10 +167,10 @@ exec(compile(script, 'script', 'exec'), {'__name__': '__main__'})
         assert!(passed, "{text}");
         let export = std::fs::read_to_string(folder.join("export.txt")).unwrap();
         assert_eq!(export, expected);
-        // Only the cap still waits for its modifier.
+        // Only the hat still waits for its modifier.
         assert_eq!(
-            text.contains("not applied to cap, which"),
-            keys == "True",
+            text.contains("not applied to hat: "),
+            keys == "keys()",
             "{text}"
         );
         assert!(!text.contains("chair"), "{text}");

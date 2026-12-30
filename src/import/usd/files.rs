@@ -197,6 +197,10 @@ impl Resolver for Files {
         if bytes.starts_with(MAGIC) {
             self.spend(packed(&bytes))?;
         }
+        let bytes = match with_zeros(&bytes) {
+            Some(text) => SharedBuffer::new(text),
+            None => bytes,
+        };
         Ok(Box::new(Cursor::new(AssetBuffer::Shared(bytes))))
     }
 
@@ -204,6 +208,51 @@ impl Resolver for Files {
         // Resolvers of one thread; none outlives another's use of the cache.
         Some(Rc::as_ptr(&self.0) as usize as u64)
     }
+}
+
+/// A text layer with `0.5` for numbers written as `.5`, which the format allows
+/// and the reader does not know. `None` where there are none.
+fn with_zeros(bytes: &[u8]) -> Option<Vec<u8>> {
+    let starts = |at: usize| {
+        bytes[at] == b'.'
+            && bytes.get(at + 1).is_some_and(u8::is_ascii_digit)
+            && at.checked_sub(1).is_some_and(|before| {
+                bytes[before].is_ascii_whitespace() || b"([{,=:;+-".contains(&bytes[before])
+            })
+    };
+    if !bytes.starts_with(b"#usda") || !(0..bytes.len()).any(starts) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() + bytes.len() / 8);
+    let mut at = 0;
+    while let Some(byte) = bytes.get(at) {
+        // Text, the names of files and remarks stay as they are.
+        let length = match byte {
+            b'"' | b'\'' | b'@' => {
+                let three = [*byte; 3];
+                let mark = if bytes[at..].starts_with(&three) {
+                    &three[..]
+                } else {
+                    &three[..1]
+                };
+                let mut end = at + mark.len();
+                while end < bytes.len() && !bytes[end..].starts_with(mark) {
+                    let escape = bytes[end] == b'\\' && mark != b"@";
+                    end += if escape { 2 } else { 1 };
+                }
+                end + mark.len() - at
+            }
+            b'#' => bytes[at..].iter().take_while(|b| **b != b'\n').count(),
+            _ => 1,
+        };
+        if starts(at) {
+            out.push(b'0');
+        }
+        let end = (at + length).min(bytes.len());
+        out.extend_from_slice(&bytes[at..end]);
+        at = end;
+    }
+    Some(out)
 }
 
 /// What the binary layers of a package unpack to, see [`packed`]. They are
@@ -464,4 +513,23 @@ fn packed(bytes: &SharedBuffer) -> u64 {
         }
     }
     total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::with_zeros;
+
+    #[test]
+    fn numbers_get_their_zero() {
+        let text = |body: &str| format!("#usda 1.0\n{body}").into_bytes();
+        let written = r#"p = [(.5, -.25,1.5),( .1,.2, 3)] # not .5
+s = "a \" .5" t = '''.5 's .5''' f = @C:\ .5\@ { .5: </A.b> }"#;
+        let read = r#"p = [(0.5, -0.25,1.5),( 0.1,0.2, 3)] # not .5
+s = "a \" .5" t = '''.5 's .5''' f = @C:\ .5\@ { 0.5: </A.b> }"#;
+        assert_eq!(with_zeros(&text(written)), Some(text(read)));
+        assert_eq!(with_zeros(&text("a = [0.5, 1.5]")), None);
+        // A text that breaks off.
+        assert_eq!(with_zeros(&text("a = .5 \"")), Some(text("a = 0.5 \"")));
+        assert_eq!(with_zeros(&text("a = .5 \"\\")), Some(text("a = 0.5 \"\\")));
+    }
 }

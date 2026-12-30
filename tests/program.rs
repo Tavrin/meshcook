@@ -7,7 +7,7 @@ use std::path::Path;
 use std::process::Command;
 
 use common::{ball, folder};
-use meshcook::commands::Access;
+use meshcook::commands::{Access, Check, Convert};
 use serde_json::{json, Value};
 
 fn meshcook(folder: &Path, arguments: &[&str]) -> (i32, String) {
@@ -239,4 +239,146 @@ fn links_do_not_lead_out_of_the_root() {
         assert_eq!(reply["result"]["isError"], true, "{arguments}: {reply}");
     }
     assert_eq!(std::fs::read_dir(&outside).unwrap().count(), before);
+}
+
+#[test]
+fn damaged_pictures_are_told_and_fail_the_check() {
+    let folder = folder("damaged-picture");
+    let access = Access::anywhere();
+    let mut paths = Vec::new();
+    for name in ["whole", "broken"] {
+        let mut png = common::picture(64, 64);
+        if name == "broken" {
+            let middle = png.len() / 2;
+            png[middle] ^= 1;
+        }
+        let mut asset = ball(16, 12);
+        common::paint(&mut asset, &png);
+        let path = folder.join(name).with_extension("glb");
+        asset.save(&path).unwrap();
+        paths.push(path);
+    }
+    let check: Check = serde_json::from_value(json!({ "inputs": paths })).unwrap();
+    let report = check.run(&access).unwrap();
+    assert!(report.files[0].failures.is_empty(), "{report}");
+    let failures = &report.files[1].failures;
+    assert!(
+        failures[0].contains("the picture paint is damaged"),
+        "{report}"
+    );
+    assert_eq!(failures.len(), 1);
+
+    let output = folder.join("copy.glb");
+    let convert = json!({ "input": paths[1], "output": output });
+    let convert: Convert = serde_json::from_value(convert).unwrap();
+    let notes = convert.run(&access).unwrap().notes;
+    assert!(
+        notes.iter().any(|note| note.contains("is damaged")),
+        "{notes:?}"
+    );
+}
+
+/// A server with a Blender that never ends.
+#[cfg(unix)]
+struct Slow {
+    folder: std::path::PathBuf,
+    server: std::process::Child,
+    input: std::process::ChildStdin,
+    lines: std::io::Lines<std::io::BufReader<std::process::ChildStdout>>,
+}
+
+#[cfg(unix)]
+impl Slow {
+    fn new(name: &str) -> Self {
+        use std::io::{BufRead as _, BufReader};
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Stdio;
+        let folder = folder(name);
+        std::fs::create_dir(folder.join("tmp")).unwrap();
+        std::fs::write(folder.join("model.blend"), "").unwrap();
+        let blender = folder.join("blender");
+        std::fs::write(
+            &blender,
+            "#!/bin/sh\necho $$ > ../../started\nexec sleep 600\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&blender, PermissionsExt::from_mode(0o755)).unwrap();
+        let mut server = Command::new(env!("CARGO_BIN_EXE_meshcook"))
+            .args(["mcp", "--allow-blender", "--root"])
+            .arg(&folder)
+            .env("MESHCOOK_BLENDER", &blender)
+            .env("TMPDIR", folder.join("tmp"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = server.stdin.take().unwrap();
+        let lines = BufReader::new(server.stdout.take().unwrap()).lines();
+        let mut slow = Self {
+            folder,
+            server,
+            input,
+            lines,
+        };
+        slow.send(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "inspect", "arguments": { "input": "model.blend" } } }));
+        slow.wait(|folder| folder.join("started").exists());
+        slow
+    }
+
+    fn send(&mut self, message: &Value) {
+        use std::io::Write as _;
+        writeln!(self.input, "{message}").unwrap();
+    }
+
+    /// The limit only ends a test that hangs.
+    fn wait(&self, done: impl Fn(&Path) -> bool) {
+        let start = std::time::Instant::now();
+        while !done(&self.folder) {
+            assert!(start.elapsed().as_secs() < 300, "nothing happened");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// Blender has ended and its folder is gone.
+    fn wait_for_order(&self) {
+        let id = std::fs::read_to_string(self.folder.join("started")).unwrap();
+        self.wait(|folder| {
+            let alive = Command::new("kill").args(["-0", id.trim()]).output();
+            !alive.unwrap().status.success()
+                && folder.join("tmp").read_dir().unwrap().next().is_none()
+        });
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn calls_can_be_cancelled_and_the_server_stays_awake() {
+    let mut slow = Slow::new("cancelled-call");
+    slow.send(&json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }));
+    let mut reply = || -> Value {
+        let line = slow.lines.next().unwrap().unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+    assert_eq!(reply()["id"], 2);
+    slow.send(
+        &json!({ "jsonrpc": "2.0", "method": "notifications/cancelled",
+        "params": { "requestId": 1 } }),
+    );
+    slow.wait_for_order();
+    // There is no answer to the first call.
+    slow.send(&json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }));
+    let line = slow.lines.next().unwrap().unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["id"], 3);
+    drop(slow.input);
+    assert!(slow.server.wait().unwrap().success());
+}
+
+#[cfg(unix)]
+#[test]
+fn nothing_stays_when_the_server_is_killed() {
+    let mut slow = Slow::new("killed-server");
+    slow.server.kill().unwrap();
+    slow.server.wait().unwrap();
+    slow.wait_for_order();
 }
